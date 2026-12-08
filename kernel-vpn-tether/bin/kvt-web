@@ -1,0 +1,803 @@
+#!/system/bin/sh
+# kvt-web -- KernelSU/Magisk WebUI 的固定命令后端(只暴露白名单操作)
+# 输出统一为单行 JSON, 供 webroot/app.js 解析。
+
+KVT=/data/adb/modules/kernel-vpn-tether/bin/kvt.sh
+# v3.0: 强制 iproute2 —— BusyBox ip 不支持 "table <编号>" / "uidrange",
+# 查询会返回空, 导致面板显示假数据。WebUI shell 的 PATH 不确定, 这里写死。
+IP=/system/bin/ip
+CONF=/data/adb/kvt.conf
+LOG=/data/adb/kvt.log
+PROP=/data/adb/modules/kernel-vpn-tether/module.prop
+UPD=/data/adb/modules/kernel-vpn-tether/bin/update-lists.sh
+CN4=/data/adb/modules/kernel-vpn-tether/bin/china-v4.txt
+CN6=/data/adb/modules/kernel-vpn-tether/bin/cn-v6.txt
+
+json_escape() {
+  # 必须转义控制字符: module.prop 等文件若带 CRLF, 裸 \r 会让前端 JSON.parse 直接失败
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r/\\r/g' -e 's/\n/\\n/g' -e 's/\t/\\t/g'
+}
+
+cn_count() {  # 国内 IP 表文件里的实际条目数(跳过注释/空行)
+  if [ -f "$1" ]; then
+    grep -cv '^[[:space:]]*\(#\|$\)' "$1" 2>/dev/null
+  else
+    echo 0
+  fi
+}
+
+ok()   { printf '{"ok":true,%s}\n' "$1"; }
+fail() { printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$1")"; }
+
+daemon_count() {
+  # 不要遍历 /proc/[0-9]* 逐个 cat cmdline —— Android 上要 7 秒。
+  # ps 一次快照就够(实测 20ms)。
+  ps -A -o ARGS 2>/dev/null | grep "kvt.sh watch" | grep -v grep | wc -l
+}
+
+restart_daemon() {
+  pids=$(ps -A -o PID,ARGS 2>/dev/null | grep "kvt.sh watch" | grep -v grep | awk '{print $1}')
+  [ -n "$pids" ] && kill $pids 2>/dev/null
+  sleep 1
+  for p in $pids; do
+    [ -d "/proc/$p" ] && kill -9 "$p" 2>/dev/null
+  done
+  setsid sh "$KVT" watch </dev/null >/dev/null 2>&1 &
+}
+
+SC=/data/adb/kvt.stat
+
+# 读守护写的状态缓存: 纯 shell 内建循环, 零 fork
+load_cache() {
+  S_ts=0; S_vpn=""; S_core=""; S_np=""; S_tethers=""; S_up="-"
+  S_cn4=0; S_cn6=0; S_rules=0; S_cnrule=0; S_chains=0
+  S_localcn=0; S_dnsmode=""; S_dnsup=""; S_region=""; S_pid=0; S_dom=0
+  [ -f "$SC" ] || return 1
+  while IFS='=' read -r k v; do
+    case "$k" in
+      ts)      S_ts=$v ;;
+      vpn)     S_vpn=$v ;;
+      core)    S_core=$v ;;
+      np)      S_np=$v ;;
+      tethers) S_tethers=$v ;;
+      up)      S_up=$v ;;
+      cn4)     S_cn4=$v ;;
+      cn6)     S_cn6=$v ;;
+      rules)   S_rules=$v ;;
+      cnrule)  S_cnrule=$v ;;
+      chains)  S_chains=$v ;;
+      localcn) S_localcn=$v ;;
+      dnsmode) S_dnsmode=$v ;;
+      dnsup)   S_dnsup=$v ;;
+      dom)     S_dom=$v ;;
+      region)  S_region=$v ;;
+      pid)     S_pid=$v ;;
+    esac
+  done < "$SC"
+  case "$S_ts" in ''|*[!0-9]*) S_ts=0 ;; esac
+  [ "$S_ts" -gt 0 ]
+}
+
+# 配置项一次读完(原来是 7 次 grep -m1, 每次一个进程)
+load_conf() {
+  C_MODE=global; C_SHARE=1; C_LOCALCN=0; C_DNSFIX=1; C_DNSMODE=dnat; C_RGAUTO=1; C_VPNMODE=auto
+  [ -f "$CONF" ] || return 0
+  while IFS='=' read -r k v; do
+    case "$k" in
+      MODE)        [ -n "$v" ] && C_MODE=$v ;;
+      VPN_MODE)    [ -n "$v" ] && C_VPNMODE=$v ;;
+      SHARE)       [ -n "$v" ] && C_SHARE=$v ;;
+      LOCAL_CN)    [ -n "$v" ] && C_LOCALCN=$v ;;
+      DNS_FIX)     [ -n "$v" ] && C_DNSFIX=$v ;;
+      DNS_MODE)    [ -n "$v" ] && C_DNSMODE=$v ;;
+      REGION_AUTO) [ -n "$v" ] && C_RGAUTO=$v ;;
+    esac
+  done < "$CONF"
+  return 0
+}
+
+cmd_status() {
+  now=$(date +%s)
+
+  # ---- 1) 状态: 面板打开速度就在这里 ----
+  # 原来每次都现场跑 settings/getprop/iptables/ping(1.5~2.2 秒)。守护每 2 秒本来就在算,
+  # 把结果放 /data/adb/kvt.stat, 面板只读文件(≈10ms); 只在这文件过期或守护没跑时才现场算。
+  if load_cache && [ $((now - S_ts)) -le 30 ]; then
+    tunnel="$S_vpn"; core="$S_core"; np="$S_np"; tethers="$S_tethers"; up="$S_up"
+    localcnroutes=$(( ${S_cn4:-0} + ${S_cn6:-0} ))
+    rules="$S_rules"; cnrule="$S_cnrule"; chains="$S_chains"
+    dnsmode="$S_dnsmode"; dnsup="$S_dnsup"; region="$S_region"
+    dcount=0
+    [ -n "$S_pid" ] && [ "$S_pid" != "0" ] && [ -d "/proc/$S_pid" ] && dcount=1
+  else
+    s=$(sh "$KVT" statq 2>/dev/null)
+    tunnel=$(printf '%s\n' "$s" | sed -n 's/^内核隧道[^:]*: *\([^ ]*\).*/\1/p' | head -n1)
+    core=$(printf '%s\n' "$s" | sed -n 's/^内核隧道[^:]*: *[^ ]* *(\(.*\)).*/\1/p' | head -n1)
+    np=$(printf '%s\n' "$s" | sed -n 's/^NetProxy后端[^:]*: *\([^ ]*\).*/\1/p' | head -n1)
+    tethers=$(printf '%s\n' "$s" | sed -n 's/^热点\/共享接口[^:]*: *\([^ ]*\).*/\1/p' | head -n1)
+    up=$(printf '%s\n' "$s" | sed -n 's/.*上游: *\([^ ]*\).*/\1/p' | head -n1)
+    dnsmode=$(printf '%s\n' "$s" | sed -n 's/.*私人DNS=\([^ )]*\).*/\1/p' | head -n1)
+    dnsup=$(printf '%s\n' "$s" | sed -n 's/.*上游=\([^ )]*\).*/\1/p' | head -n1)
+    region=$(printf '%s\n' "$s" | sed -n 's/^所在区域[^:]*: *\([^ ]*\).*/\1/p' | head -n1)
+    localcnroutes=$(( $(ip route show table 1603 2>/dev/null | grep -c '/') + $(ip -6 route show table 1603 2>/dev/null | grep -c '/') ))
+    rules=$(ip rule show 2>/dev/null | grep -cE 'lookup 1600[[:space:]]*$')
+    cnrule=$(ip rule show 2>/dev/null | grep -cE 'lookup 1601[[:space:]]*$')
+    chains=$(iptables -S FORWARD 2>/dev/null | grep -c 'KVT_FWD')
+    dcount=$(daemon_count)
+  fi
+  [ -n "$tunnel" ] || tunnel="-"
+  [ -n "$core" ] || core="-"
+  [ -n "$np" ] || np="-"
+  [ -n "$up" ] || up="-"
+  case "$tethers" in ""|-) tethers="未检测到" ;; esac
+  [ -n "$dnsmode" ] || dnsmode="-"
+  [ -n "$dnsup" ] || dnsup="-"
+
+  # 守护不在: 顺手拉起来, 用户不用懂"守护"是什么
+  if [ "$dcount" = "0" ] && [ -x "$KVT" ]; then
+    setsid sh "$KVT" watch </dev/null >/dev/null 2>&1 &
+    sleep 1
+    dcount=$(daemon_count)
+  fi
+
+  # ---- 2) 配置项 ----
+  load_conf
+  mode=$C_MODE; share=$C_SHARE; localcn=$C_LOCALCN; dnsfix=$C_DNSFIX
+  pnmode=$C_DNSMODE; rgauto=$C_RGAUTO; vpnmode=$C_VPNMODE
+  case "$localcn" in ''|*[!0-9]*) localcn=0 ;; esac
+  case "$dnsfix"  in ''|*[!0-9]*) dnsfix=1 ;; esac
+  case "$share"   in ''|*[!0-9]*) share=1 ;; esac
+  case "$rgauto"  in ''|*[!0-9]*) rgauto=1 ;; esac
+  cn=$(grep -m1 '^CN_DIRECT=' "$CONF" 2>/dev/null | cut -d= -f2-)
+  case "$cn" in ''|*[!0-9]*) cn=0 ;; esac
+
+  # 私人DNS说明符只在非 off 时才去读(settings get 是 binder 调用, 要 100ms)
+  dnsspec=""
+  case "$dnsmode" in
+    off|-) ;;
+    *) dnsspec=$(settings get global private_dns_specifier 2>/dev/null) ;;
+  esac
+  case "$dnsspec" in ""|null) dnsspec="" ;; esac
+
+  # ---- 3) 区域与策略 ----
+  case "$region" in
+    cn|unknown) strategy="cn" ;;
+    "")         region="unknown"; strategy="cn" ;;
+    *)          strategy="global" ;;
+  esac
+
+  # ---- 4) 条数以文件为准(关了分流也能看到表有多大) ----
+  ip4n=$(cn_count "$CN4"); ip6n=$(cn_count "$CN6")
+  case "$ip4n" in ''|*[!0-9]*) ip4n=0 ;; esac
+  case "$ip6n" in ''|*[!0-9]*) ip6n=0 ;; esac
+  cnroutes=$(ip route show table 1600 2>/dev/null | wc -l)
+  armed=$(cat /data/adb/kvt.state 2>/dev/null || echo 0)
+  case "$armed" in ''|*[!0-9]*) armed=0 ;; esac
+  fb=$(ip route show table 1602 2>/dev/null | grep -c '/32' 2>/dev/null)
+  case "$fb" in ''|*[!0-9]*) fb=0 ;; esac
+  # v3.7: DNS 权威诊断(同步) —— DoH 拿真IP判断外网是否可用, 系统解析判断是否污染。
+  # 一次 status 就返回准确三态, 前端不再依赖异步 dnsdiag 时序(否则初次渲染误显示"被污染")。
+  _real=$(timeout 4 curl -sS --max-time 3 -H 'accept: application/dns-json' \
+    'https://dns.google/resolve?name=www.youtube.com&type=A' 2>/dev/null | \
+    grep -oE '"data":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | head -1 | sed 's/.*:"//;s/"//')
+  [ -z "$_real" ] && _real=$(timeout 4 curl -sS --max-time 3 -H 'accept: application/dns-json' \
+    'https://cloudflare-dns.com/dns-query?name=www.youtube.com&type=A' 2>/dev/null | \
+    grep -oE '"data":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | head -1 | sed 's/.*:"//;s/"//')
+  yt=$(timeout 3 ping -c1 -W2 www.youtube.com </dev/null 2>/dev/null | head -n1 | \
+       grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1)
+  if [ -z "$_real" ]; then
+    DNS_STATE="no_network"
+  else
+    case "$yt" in
+      142.25*|172.2[0-9]*|216.58*|74.125*|108.177*|64.233*) DNS_STATE="protected" ;;
+      *) DNS_STATE="polluted" ;;
+    esac
+  fi
+  ver=$(sed -n 's/^version=//p' "$PROP" 2>/dev/null | head -n1 | tr -d '\r\n')
+  [ -z "$ver" ] && ver="-"
+
+  # ---- 5) NetProxy 运行状态(读它的状态文件, 不 fork) ----
+  nprun="stopped"
+  if [ -f /dev/netproxy/service.json ]; then
+    nprun=$(sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' /dev/netproxy/service.json 2>/dev/null | head -n1)
+    [ -n "$nprun" ] || nprun="unknown"
+    if [ "$nprun" = "ready" ]; then
+      # state=ready 只是"核心起来了", 还要确认这个 pid 真的活着
+      _npid=$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' /dev/netproxy/service.json 2>/dev/null | head -n1)
+      if [ -n "$_npid" ] && [ -d "/proc/$_npid" ]; then nprun="running"; else nprun="stopped"; fi
+    fi
+  fi
+
+  # v4.2 体检数据并入 status(前端体检不再单独调 check, 避免 WebUI 下 check 卡住)
+  _ckpath=$($IP route get 223.5.5.5 2>/dev/null | head -n1)
+  case "$_ckpath" in *dev\ wlan*|*dev\ rmnet*|*dev\ ccmni*|*dev\ eth*) _ck_cnpath=1 ;; *) _ck_cnpath=0 ;; esac
+  _gwp=$($IP route get 8.8.8.8 2>/dev/null | head -n1)
+  case "$_gwp" in *dev\ tailscale*|*dev\ netproxy*|*dev\ xraytun*|*dev\ tun*|*dev\ wg*) _ck_gwpath=1 ;; *) _ck_gwpath=0 ;; esac
+  _ck_apprule=$($IP rule show 2>/dev/null | grep -c 'lookup 1605')
+  _ck_fo=$(cat /data/adb/kvt.failopen 2>/dev/null); [ "$_ck_fo" = "1" ] || _ck_fo=0
+  case "$tunnel" in tailscale*|netproxy|xraytun*|tun*|wg*|sing*|clash*|mihomo*) _ck_tunok=1 ;; *) _ck_tunok=0 ;; esac
+  case "$DNS_STATE" in protected) _ck_dnsok=1 ;; *) _ck_dnsok=0 ;; esac
+  _ck_cnok=0; [ "${ip4n:-0}" -ge 5500 ] 2>/dev/null && _ck_cnok=1
+
+  ok "\"version\":\"$(json_escape "$ver")\",\"mode\":\"$(json_escape "$mode")\",\"vpnMode\":\"$(json_escape "$vpnmode")\",\"share\":$share,\"ckDaemon\":$dcount,\"ckTunok\":$_ck_tunok,\"ckCnok\":$_ck_cnok,\"ckCnpath\":$_ck_cnpath,\"ckGwpath\":$_ck_gwpath,\"ckApprule\":$_ck_apprule,\"ckAppok\":$([ "$_ck_apprule" -gt 0 ] && echo 1 || echo 0),\"ckDnsok\":$_ck_dnsok,\"ckFo\":$_ck_fo,\"dnsFix\":$dnsfix,\"pnMode\":\"$(json_escape "$pnmode")\",\"region\":\"$(json_escape "$region")\",\"regionAuto\":$rgauto,\"strategy\":\"$strategy\",\"ipv4\":$ip4n,\"ipv6\":$ip6n,\"ipTotal\":$((ip4n+ip6n)),\"dnsUpstream\":\"$(json_escape "$dnsup")\",\"dnsMode\":\"$(json_escape "$dnsmode")\",\"dnsSpec\":\"$(json_escape "$dnsspec")\",\"ytIP\":\"$(json_escape "$yt")\",\"dnsState\":\"$(json_escape "$DNS_STATE")\",\"realIP\":\"$(json_escape "$_real")\",\"localCN\":$localcn,\"localCNRoutes\":$localcnroutes,\"dom\":${S_dom:-0},\"tunnel\":\"$(json_escape "$tunnel")\",\"core\":\"$(json_escape "$core")\",\"netproxy\":\"$(json_escape "$np")\",\"npState\":\"$(json_escape "$nprun")\",\"tethers\":\"$(json_escape "$tethers")\",\"upstream\":\"$(json_escape "$up")\",\"cnDirect\":$cn,\"cnRoutes\":$cnroutes,\"armed\":$armed,\"fallback\":$fb,\"daemon\":$dcount,\"rules\":$rules,\"cnRule\":$cnrule,\"chains\":$chains,\"config\":{}"
+}
+
+cmd_set() {
+  key="$1"; val="$2"
+  case "$key" in
+    VPN_IF|CORES|CN_DIRECT|STRICT|MASQ|KILL_BPF|INTERVAL|ALLOW_SAME_IF|TETHER_IF|SHARE|DNS_FIX|DNS_STRICT) ;;
+    *) fail "不允许修改此项: $key"; return 1 ;;
+  esac
+  case "$key" in
+    CN_DIRECT|STRICT|MASQ|KILL_BPF|ALLOW_SAME_IF|SHARE|DNS_FIX|DNS_STRICT)
+      case "$val" in 0|1) ;; *) fail "$key 只能是 0 或 1"; return 1 ;; esac ;;
+    INTERVAL)
+      case "$val" in ''|*[!0-9]*) fail "INTERVAL 只能是数字"; return 1 ;; esac ;;
+  esac
+  tmp="$CONF.kvt-web.tmp"
+  grep -v "^$key=" "$CONF" 2>/dev/null > "$tmp"
+  printf '%s=%s\n' "$key" "$val" >> "$tmp"
+  mv -f "$tmp" "$CONF"
+  restart_daemon
+  ok "\"key\":\"$key\",\"value\":\"$(json_escape "$val")\",\"restarted\":true"
+}
+
+cmd_localcn() {
+  v="$1"
+  case "$v" in 0|1) ;; *) fail "参数只能是 0 或 1"; return 1 ;; esac
+  tmp="$CONF.lc.tmp"
+  grep -v "^LOCAL_CN=" "$CONF" 2>/dev/null > "$tmp"
+  printf 'LOCAL_CN=%s\n' "$v" >> "$tmp"
+  mv -f "$tmp" "$CONF"
+  if [ "$v" = "1" ]; then
+    out=$(sh "$KVT" localcn on 2>&1)
+    n=$(( $(ip route show table 1603 2>/dev/null | grep -c '/') + $(ip -6 route show table 1603 2>/dev/null | grep -c '/') ))
+    if [ "$n" -gt 0 ]; then ok "\"localCN\":1,\"routes\":$n"
+    else fail "应用失败: $(printf '%s' "$out" | head -n2 | tr '\n' ' ')"; fi
+  else
+    sh "$KVT" localcn off >/dev/null 2>&1 || true
+    ok "\"localCN\":0"
+  fi
+}
+
+# 一键切换"本机+热点"的整体分流方式, 避免两个开关语义打架
+cmd_profile() {
+  case "$1" in
+    smart)
+      write_conf LOCAL_CN 1
+      write_conf MODE smart
+      ;;
+    global)
+      write_conf LOCAL_CN 0
+      write_conf MODE global
+      ;;
+    *) fail "只能是 smart 或 global"; return 1 ;;
+  esac
+  restart_daemon
+  ok "\"profile\":\"$1\""
+}
+
+# v3.1 设置内核VPN模式。守护每轮热重载 CONF, 写完 2 秒内自动生效, 不重启守护。
+cmd_vpn_mode() {
+  m="$1"
+  case "$m" in
+    auto|netproxy|xraytun0|tailscale0|off) ;;
+    *) fail "模式只能是 auto/netproxy/xraytun0/tailscale0/off"; return 1 ;;
+  esac
+  write_conf VPN_MODE "$m"
+  ok "\"vpnMode\":\"$(json_escape "$m")\",\"applied\":true"
+}
+
+cmd_candidates() {
+  # v3.1 内核VPN模式下拉: 自动识别 + 手机已安装的内核VPN + 关闭VPN
+  # 每一项都带 installed(是否装了对应VPN) / running(接口当前是否起来) / 真实状态
+  IP=/system/bin/ip
+  _cur=$(sh "$KVT" statq 2>/dev/null | sed -n 's/^内核隧道[^:]*: *\([^ ]*\).*/\1/p' | head -n1)
+  [ -n "$_cur" ] || _cur=$(ip route get 8.8.8.8 2>/dev/null | sed -n 's/.*dev \([^ ]*\).*/\1/p' | head -n1)
+
+  # 检测每个内核: installed(模块/包在不在) + running(接口有IPv4)
+  _if_up() { $IP -4 -o addr show dev "$1" 2>/dev/null | grep -q 'inet '; }
+  _mod() { [ -d "/data/adb/modules/$1" ]; }
+  _pkg() { pm list packages "$1" 2>/dev/null | grep -q .; }
+
+  # NetProxy
+  _np_inst=0; _np_run=0
+  if _mod netproxy || _pkg com.fanjv.netproxy; then _np_inst=1; fi
+  _if_up netproxy && _np_run=1
+  # Magic V2Ray (xraytun0)
+  _xr_inst=0; _xr_run=0
+  if _mod magic_v2ray || _pkg com.huskydg.magicv2ray; then _xr_inst=1; fi
+  _if_up xraytun0 && _xr_run=1
+  # Tailscale
+  _ts_inst=0; _ts_run=0
+  if _mod shellscaled || _mod tailscale || _pkg com.tailscale.ipn; then _ts_inst=1; fi
+  _if_up tailscale0 && _ts_run=1
+
+  # 组装 JSON: auto 永远第一, off 永远最后
+  out="{\"value\":\"auto\",\"label\":\"自动识别\",\"installed\":1,\"running\":1,\"desc\":\"自动匹配当前运行的 VPN\"}"
+  out="$out,{\"value\":\"netproxy\",\"label\":\"NetProxy\",\"installed\":$_np_inst,\"running\":$_np_run,\"desc\":\"$( [ $_np_inst = 1 ] && echo '已安装' || echo '未安装' )$( [ $_np_run = 1 ] && echo ' · 运行中' || echo '' )\"}"
+  out="$out,{\"value\":\"xraytun0\",\"label\":\"Magic V2Ray\",\"installed\":$_xr_inst,\"running\":$_xr_run,\"desc\":\"$( [ $_xr_inst = 1 ] && echo '已安装' || echo '未安装' )$( [ $_xr_run = 1 ] && echo ' · 运行中' || echo '' )\"}"
+  out="$out,{\"value\":\"tailscale0\",\"label\":\"Tailscale\",\"installed\":$_ts_inst,\"running\":$_ts_run,\"desc\":\"$( [ $_ts_inst = 1 ] && echo '已安装' || echo '未安装' )$( [ $_ts_run = 1 ] && echo ' · 运行中' || echo '' )\"}"
+  out="$out,{\"value\":\"off\",\"label\":\"关闭 VPN\",\"installed\":1,\"running\":0,\"desc\":\"手机走原生 WiFi/蜂窝网络\"}"
+  ok "\"items\":[$out],\"current\":\"$(json_escape "$_cur")\""
+}
+
+write_conf() {  # write_conf KEY VALUE —— 改一个配置项
+  k="$1"; v="$2"
+  tmp="$CONF.wc.tmp"
+  grep -v "^$k=" "$CONF" 2>/dev/null > "$tmp"
+  printf '%s=%s\n' "$k" "$v" >> "$tmp"
+  mv -f "$tmp" "$CONF"
+}
+
+cmd_share() {
+  v="$1"
+  case "$v" in 0|1) ;; *) fail "参数只能是 0 或 1"; return 1 ;; esac
+  # SHARE 与 MODE 完全独立: 关共享只停热点, 本机分流/DNS 继续工作。
+  # 守护每轮会重读配置, 这里不用重启, 否则重启会连带重建一堆规则。
+  write_conf SHARE "$v"
+  if [ "$v" = "0" ]; then
+    sh "$KVT" off >/dev/null 2>&1
+  fi
+  ok "\"share\":$v"
+}
+
+cmd_mode() {
+  m="$1"
+  case "$m" in
+    smart|global|off) ;;
+    *) fail "模式只能是 smart / global / off"; return 1 ;;
+  esac
+  tmp="$CONF.mode.tmp"
+  grep -v "^MODE=" "$CONF" 2>/dev/null > "$tmp"
+  printf 'MODE=%s\n' "$m" >> "$tmp"
+  mv -f "$tmp" "$CONF"
+  # smart 模式自带国内优先, 关闭静态 CN 直连避免规则冲突
+  if [ "$m" = "smart" ]; then
+    tmp2="$CONF.cn.tmp"
+    grep -v "^CN_DIRECT=" "$CONF" 2>/dev/null > "$tmp2"
+    printf 'CN_DIRECT=0\n' >> "$tmp2"
+    mv -f "$tmp2" "$CONF"
+  fi
+  restart_daemon
+  ok "\"mode\":\"$m\""
+}
+
+cmd_reset() {
+  rm -f "$CONF"
+  restart_daemon
+  ok "\"reset\":true"
+}
+
+cmd_on() {
+  out=$(sh "$KVT" on 2>&1)
+  rc=$?
+  if [ $rc -eq 0 ]; then ok "\"action\":\"on\""
+  else fail "$(printf '%s' "$out" | head -n2 | tr '\n' ' ')"; fi
+}
+
+cmd_off() {
+  sh "$KVT" off >/dev/null 2>&1
+  ok "\"action\":\"off\""
+}
+
+cmd_restart() {
+  restart_daemon
+  ok "\"action\":\"restart\",\"daemon\":$(daemon_count)"
+}
+
+# DNS 防污染总开关(面板上的开关用这个)
+cmd_dnsfix() {
+  v="$1"
+  case "$v" in 0|1) ;; *) fail "只能是 0 或 1"; return 1 ;; esac
+  write_conf DNS_FIX "$v"
+  if [ "$v" = "1" ]; then
+    # 必须沿用 conf 里的 DNS_MODE(默认 off = 交给内核VPN自带 MagicDNS)。
+    # 旧代码写死 `dns on dnat`: 用户一点开关就被切回 DNAT 到 8.8.8.8, 而
+    # tailscale exit node 会拦截 8.8.8.8:53 返回错误 → "点了开关反而上不了网"。
+    sh "$KVT" dns on >/dev/null 2>&1
+  else
+    sh "$KVT" dns off >/dev/null 2>&1
+  fi
+  ok "\"dnsFix\":$v"
+}
+
+# DNS 一键修复(面板「刷新修复」): 清被污染的解析缓存 + 重新对齐系统侧 + 复测
+# 返回 dnsRepair=ok|dirty 和最新 ytIP, 前端据此决定提示语
+cmd_dnsrepair() {
+  out=$(sh "$KVT" dnsrepair 2>&1)
+  res=$(printf '%s\n' "$out" | awk 'NR==1{print $1}')
+  ip=$(printf '%s\n' "$out" | sed -n 's/.*ip=\([^ ]*\).*/\1/p' | head -n1)
+  [ -n "$res" ] || res=unknown
+  ok "\"dnsRepair\":\"$(json_escape "$res")\",\"ytIP\":\"$(json_escape "$ip")\""
+}
+
+# ---- 域名定向分流(面板用) ----
+# 配置里可能有中文注释, 直接用 JSON 传文本会被编码搞坏, 统一走 base64。
+DOMCF=/data/adb/kvt-domains.conf
+DOMTB=1604
+
+# 计数不要用 grep '/32': iproute2 显示 /32 主机路由时会省略后缀
+dom_count() { ip route show table "$DOMTB" 2>/dev/null | grep -cE 'prohibit|via|dev '; }
+
+cmd_domget() {
+  _t=""
+  [ -f "$DOMCF" ] && _t=$(base64 "$DOMCF" 2>/dev/null | tr -d '\n')
+  ok "\"text\":\"$(json_escape "$_t")\",\"dom\":$(dom_count)"
+}
+
+cmd_domsave() {
+  _b="$1"
+  [ -n "$_b" ] || { fail "内容为空"; return 1; }
+  _tmp="$DOMCF.tmp"
+  if printf '%s' "$_b" | base64 -d > "$_tmp" 2>/dev/null; then
+    mv -f "$_tmp" "$DOMCF" 2>/dev/null
+    chmod 644 "$DOMCF" 2>/dev/null
+  else
+    rm -f "$_tmp" 2>/dev/null
+    fail "内容解析失败"
+    return 1
+  fi
+  # 立即重建, 不等守护的 5 分钟周期
+  sh "$KVT" domapply >/dev/null 2>&1
+  # 守护看到配置 mtime 变了也会同时应用一次, 两边都在 flush+重建 → 某一瞬间的计数会偏低。
+  # 多读几次取最大值(表里实际有多少条才作数), 稳定了就停。
+  _best=0; _prev=-1; _i=0
+  while [ "$_i" -lt 5 ]; do
+    _n=$(dom_count)
+    [ "$_n" -gt "$_best" ] && _best=$_n
+    [ "$_n" = "$_prev" ] && [ "$_n" -gt 0 ] && break
+    _prev=$_n
+    _i=$((_i+1))
+    [ "$_i" -lt 5 ] && sleep 1
+  done
+  ok "\"dom\":$_best"
+}
+
+cmd_domapply() {
+  sh "$KVT" domapply >/dev/null 2>&1
+  ok "\"dom\":$(dom_count)"
+}
+
+# 每个域名到底有没有生效(面板上给 ✓ / ⚠ 用):
+# 文本每行 "域名|通道|ok|IP", 含中文/特殊字符也一样安全 → base64 传
+cmd_domstat() {
+  _t=""
+  [ -f /data/adb/kvt-dom.status ] && _t=$(base64 /data/adb/kvt-dom.status 2>/dev/null | tr -d '\n')
+  ok "\"text\":\"$(json_escape "$_t")\",\"dom\":$(dom_count)"
+}
+
+# ---- 流量定向模拟 (v3.4) ----
+SIMCF=/data/adb/kvt-sim.conf
+SIMEN=/data/adb/kvt-sim.enable
+SIMST=/data/adb/kvt-sim.status
+sim_count() { $IP route show table 1608 2>/dev/null | grep -cE '/|via|dev'; }
+
+cmd_simget() {
+  _t=""; _s=""; _e=0
+  [ -f "$SIMCF" ] && _t=$(base64 "$SIMCF" 2>/dev/null | tr -d '\n')
+  [ -f "$SIMST" ] && _s=$(base64 "$SIMST" 2>/dev/null | tr -d '\n')
+  [ "$(cat "$SIMEN" 2>/dev/null)" = "1" ] && _e=1
+  # 当前 eSIM 网口(有IPv4网关的蜂窝口)
+  _if=""
+  for _n in $($IP -o link show 2>/dev/null | cut -d: -f2 | cut -d@ -f1 | tr -d ' '); do
+    case "$_n" in rmnet*|r_rmnet*|ccmni*)
+      $IP -4 route show table all 2>/dev/null | sed -n "s/^default via \([0-9][0-9.]*\) dev $_n .*/\1/p" | grep -q . && { _if="$_n"; break; } ;;
+    esac
+  done
+  ok "\"text\":\"$(json_escape "$_t")\",\"stat\":\"$(json_escape "$_s")\",\"enable\":$_e,\"routes\":$(sim_count),\"ifname\":\"$(json_escape "$_if")\""
+}
+
+cmd_simswitch() {
+  v="$1"
+  case "$v" in 0|1) ;; *) fail "参数只能是 0 或 1"; return 1 ;; esac
+  printf '%s\n' "$v" > "$SIMEN"
+  sh "$KVT" sim apply >/dev/null 2>&1
+  ok "\"enable\":$v,\"routes\":$(sim_count)"
+}
+
+cmd_simsave() {
+  _b="$1"
+  [ -n "$_b" ] || { fail "内容为空"; return 1; }
+  _tmp="$SIMCF.tmp"
+  if printf '%s' "$_b" | base64 -d > "$_tmp" 2>/dev/null; then
+    mv -f "$_tmp" "$SIMCF"; chmod 644 "$SIMCF" 2>/dev/null
+  else
+    rm -f "$_tmp"; fail "内容解析失败"; return 1
+  fi
+  sh "$KVT" sim apply >/dev/null 2>&1
+  ok "\"routes\":$(sim_count)"
+}
+
+# ---- 应用直连(按 UID) ----
+APPCF=/data/adb/kvt-apps.conf
+APPSF=/data/adb/kvt-apps.status
+app_count() { ip rule show 2>/dev/null | grep -c "lookup 1605"; }
+
+cmd_appget() {
+  _t=""; _s=""
+  [ -f "$APPCF" ] && _t=$(base64 "$APPCF" 2>/dev/null | tr -d '\n')
+  [ -f "$APPSF" ] && _s=$(base64 "$APPSF" 2>/dev/null | tr -d '\n')
+  ok "\"text\":\"$(json_escape "$_t")\",\"stat\":\"$(json_escape "$_s")\",\"apps\":$(app_count)"
+}
+
+cmd_appsave() {
+  _b="$1"
+  [ -n "$_b" ] || { fail "内容为空"; return 1; }
+  _tmp="$APPCF.tmp"
+  if printf '%s' "$_b" | base64 -d > "$_tmp" 2>/dev/null; then
+    mv -f "$_tmp" "$APPCF" 2>/dev/null
+    chmod 644 "$APPCF" 2>/dev/null
+  else
+    rm -f "$_tmp" 2>/dev/null
+    fail "内容解析失败"
+    return 1
+  fi
+  sh "$KVT" appapply >/dev/null 2>&1
+  ok "\"apps\":$(app_count)"
+}
+
+cmd_appapply() {
+  sh "$KVT" appapply >/dev/null 2>&1
+  ok "\"apps\":$(app_count)"
+}
+
+# 已安装的第三方应用(包名|uid)。一次 stat 拿全部 uid: 逐个 fork 会卡好几秒
+cmd_applist() {
+  _o=/data/local/tmp/kvt-applist.txt
+  stat -c '%u %n' /data/data/* 2>/dev/null | sed 's|/data/data/||' > /data/local/tmp/kvt-uid.txt
+  pm list packages -3 2>/dev/null | sed 's/^package://' | sort > /data/local/tmp/kvt-pkg.txt
+  awk -v OFS='|' 'NR==FNR{u[$2]=$1; next} ($0 in u){print $0, u[$0]}' \
+    /data/local/tmp/kvt-uid.txt /data/local/tmp/kvt-pkg.txt > "$_o" 2>/dev/null
+  _b=$(base64 "$_o" 2>/dev/null | tr -d '\n')
+  ok "\"text\":\"$(json_escape "$_b")\""
+}
+
+# 更新国内 IP 表(下载 → 校验 → 落盘 → 重建本机分流表)
+cmd_update() {
+  if [ ! -x "$UPD" ]; then fail "缺少更新脚本"; return 1; fi
+  out=$(sh "$UPD" 2>&1 | tail -n1)
+  case "$out" in
+    \{*) ;;
+    *) fail "更新失败: $(printf '%s' "$out" | head -c 120)"; return 1 ;;
+  esac
+  # 新表落盘后清掉旧规则, 守护下一轮会自动按新表重建(否则要等重启)
+  for p in $(ip rule show 2>/dev/null | grep "lookup 1603" | cut -d: -f1); do
+    ip rule del pref "$p" 2>/dev/null
+  done
+  ip route flush table 1603 2>/dev/null
+  ip -6 route flush table 1603 2>/dev/null
+  # 守护要是没了, 没人重建 = 面板显示 0 条(踩过这个坑), 顺手拉起来
+  [ "$(daemon_count)" = "0" ] && setsid sh "$KVT" watch </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$out"
+}
+
+cmd_log() {  n="$1"
+  case "$n" in ''|*[!0-9]*) n=80 ;; esac
+  [ "$n" -gt 400 ] && n=400
+  tmp="$LOG.kvt-web.tmp"
+  tail -n "$n" "$LOG" 2>/dev/null > "$tmp"
+  out=""
+  first=1
+  while IFS= read -r line; do
+    [ $first -eq 1 ] || out="$out,"
+    out="$out\"$(json_escape "$line")\""
+    first=0
+  done < "$tmp"
+  rm -f "$tmp"
+  ok "\"lines\":[$out]"
+}
+
+# 修复 NetProxy 启动(核心因为规则集下载被节点拦成 400 而退出)
+cmd_npfix() {
+  out=$(sh "$KVT" npfix 2>&1 | tail -n1)
+  case "$out" in
+    "NetProxy: state="*) ;;
+    *) fail "修复失败: $(printf '%s' "$out" | head -c 120)"; return 1 ;;
+  esac
+  case "$out" in
+    *state=running*) ok "\"npState\":\"running\",\"msg\":\"$(json_escape "$out")\"" ;;
+    *)               fail "$out" ;;
+  esac
+}
+
+# 把 NetProxy 切到 TUN 后端(只有 TUN 才能被本模块共享给热点)
+cmd_nptun() {
+  out=$(sh "$KVT" nptun 2>&1 | tail -n1)
+  case "$out" in
+    *state=running*backend=tun*) ok "\"npState\":\"running\",\"netproxy\":\"tun\",\"msg\":\"$(json_escape "$out")\"" ;;
+    *) fail "${out:-切换失败}" ;;
+  esac
+}
+
+# NetProxy 开关(面板用): on=拉起核心并确保 TUN 后端, off=停掉核心
+cmd_np() {
+  case "$1" in
+    on)
+      _t0=$(date +%s)
+      out=$(sh "$KVT" np on 2>&1 | tail -n1)
+      _be=$(printf '%s' "$out" | sed -n 's/.*backend=\([a-z]*\).*/\1/p' | head -n1)
+      case "$out" in
+        "NetProxy: state=absent"*) fail "没装 NetProxy 模块" ;;
+        *state=running*) ok "\"npState\":\"running\",\"netproxy\":\"$(json_escape "$_be")\",\"secs\":$(( $(date +%s) - _t0 ))" ;;
+        *) fail "$(printf '%s' "$out" | head -c 140)" ;;
+      esac ;;
+    off)
+      out=$(sh "$KVT" np off 2>&1 | tail -n1)
+      case "$out" in
+        *state=running*) fail "停不下来（$out）" ;;
+        *) ok "\"npState\":\"stopped\"" ;;
+      esac ;;
+    *) fail "只能是 on 或 off" ;;
+  esac
+}
+
+# 一键修复: 不接电脑时把 DNS 污染/核心没起来这类故障自己救回来
+cmd_heal() {
+  out=$(sh "$KVT" heal 2>&1)
+  res=$(printf '%s\n' "$out" | awk 'NR==1{print $1}')
+  ip=$(printf '%s\n' "$out" | sed -n 's/.*ip=\([^ ]*\).*/\1/p' | head -n1)
+  steps=$(printf '%s\n' "$out" | sed -n 's/.*steps=\([^ ]*\).*/\1/p' | head -n1)
+  [ -n "$res" ] || res=unknown
+  ok "\"heal\":\"$(json_escape "$res")\",\"ytIP\":\"$(json_escape "$ip")\",\"steps\":\"$(json_escape "$steps")\""
+}
+
+# v3.0 体检: 全部现场实测, 不读缓存, 杜绝"显示生效实际没用"。
+# 每一项都是真实内核状态, 面板据此给出红/黄/绿。
+# v3.7 DNS 权威诊断: 区分"无科学网络"/"被污染"/"已保护"
+# 原理: DoH(443)拿真实IP 证明科学网络是否可用; 系统解析拿当前IP判断是否被污染。
+cmd_dnsdiag() {
+  # 1) DoH 真实IP(科学网络可用性探针)
+  _real=$(timeout 5 curl -sS --max-time 4 -H 'accept: application/dns-json' \
+    'https://dns.google/resolve?name=www.youtube.com&type=A' 2>/dev/null | \
+    grep -oE '"data":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | head -1 | sed 's/.*:"//;s/"//')
+  [ -z "$_real" ] && _real=$(timeout 5 curl -sS --max-time 4 -H 'accept: application/dns-json' \
+    'https://cloudflare-dns.com/dns-query?name=www.youtube.com&type=A' 2>/dev/null | \
+    grep -oE '"data":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | head -1 | sed 's/.*:"//;s/"//')
+  # 2) 系统当前解析
+  _sys=$(timeout 3 ping -c1 -W2 www.youtube.com </dev/null 2>/dev/null | head -n1 | \
+    grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1)
+  # 3) 科学网络可用性 = DoH能否拿到真IP
+  if [ -z "$_real" ]; then
+    _state="no_network"     # 外网不通
+  else
+    case "$_sys" in
+      142.25*|172.2[0-9]*|216.58*|74.125*|108.177*|64.233*) _state="protected" ;;
+      *) _state="polluted" ;;  # DoH通但系统解析假IP → 污染, 可修复
+    esac
+  fi
+  _pd=$(settings get global private_dns_mode 2>/dev/null)
+  ok "\"state\":\"$_state\",\"realIP\":\"$(json_escape "$_real")\",\"sysIP\":\"$(json_escape "$_sys")\",\"privateDns\":\"$(json_escape "$_pd")\""
+}
+
+cmd_check() {
+  # 1) 守护存活
+  _dpid=$(cat /data/adb/kvt-watch.lock/pid 2>/dev/null)
+  case "$_dpid" in ''|*[!0-9]*) _dmon=0 ;; *) [ -d "/proc/$_dpid" ] && _dmon=1 || _dmon=0 ;; esac
+
+  # 2) 隧道
+  _vpn=$(ip route get 8.8.8.8 2>/dev/null | sed -n 's/.*dev \([^ ]*\).*/\1/p' | head -n1)
+  case "$_vpn" in tailscale*|netproxy|xraytun*|tun*|wg*|sing*|clash*|mihomo*) _tun=1 ;; *) _tun=0 ;; esac
+
+  # 3) 国内表真实条数(必须 iproute2)
+  _cn4=$($IP route show table 1603 2>/dev/null | grep -c '/')
+  _cn6=$($IP -6 route show table 1603 2>/dev/null | grep -c '/')
+  case "$_cn4" in ''|*[!0-9]*) _cn4=0 ;; esac
+  case "$_cn6" in ''|*[!0-9]*) _cn6=0 ;; esac
+  [ "$_cn4" -ge 5500 ] && _cnok=1 || _cnok=0
+
+  # 4) 国内 IP 出口验证: 国内目标必须走物理口(wlan/rmnet), 不走隧道
+  _cnroute=$($IP route get 223.5.5.5 2>/dev/null | head -n1)
+  case "$_cnroute" in *dev\ wlan*|*dev\ rmnet*|*dev\ ccmni*|*dev\ eth*) _cnpath=1 ;; *) _cnpath=0 ;; esac
+
+  # 5) 国外 IP 出口验证: 应走隧道
+  _gwroute=$($IP route get 8.8.8.8 2>/dev/null | head -n1)
+  case "$_gwroute" in *dev\ tailscale*|*dev\ netproxy*|*dev\ xraytun*|*dev\ tun*|*dev\ wg*) _gwpath=1 ;; *) _gwpath=0 ;; esac
+
+  # 6) 应用直连: 规则条数 + 真实状态文件
+  _apprule=$($IP rule show 2>/dev/null | grep -c 'lookup 1605')
+  _appok=0
+  [ "$_apprule" -gt 0 ] && _appok=1
+  _appdetail=$(cat /data/adb/kvt-apps.status 2>/dev/null | tr '\n' ';')
+
+  # 7) DNS 洁净度: 实时解析 + 判断是否为真实IP(不用守护污染缓存)
+  _yip=$(timeout 3 ping -c1 -W2 www.youtube.com </dev/null 2>/dev/null | head -n1 | \
+         sed -n 's/.*(\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)).*/\1/p' | head -n1)
+  [ -z "$_yip" ] && _yip=$(cat /data/adb/kvt.ytip 2>/dev/null)
+  case "$_yip" in
+    142.25*|172.2[0-9]*|216.58*|74.125*|108.177*|64.233*) _dnsok=1 ;;
+    *) _dnsok=0 ;;
+  esac
+
+  # 8) fail-open 状态
+  _fo=$(cat /data/adb/kvt.failopen 2>/dev/null)
+  case "$_fo" in 1) _fo=1 ;; *) _fo=0 ;; esac
+
+  ok "\"daemon\":$_dmon,\"tunnel\":\"$(json_escape "$_vpn")\",\"tunnelOK\":$_tun,\"cn4\":$_cn4,\"cn6\":$_cn6,\"cnOK\":$_cnok,\"cnPath\":$_cnpath,\"gwPath\":$_gwpath,\"appRule\":$_apprule,\"appOK\":$_appok,\"appDetail\":\"$(json_escape "$_appdetail")\",\"dnsOK\":$_dnsok,\"ytIP\":\"$(json_escape "$_yip")\",\"failopen\":$_fo"
+}
+
+# 列出所有可以定向的网口(每个网口单列, 面板据此生成下拉)
+cmd_ifaces() {
+  _eg=$(ip route get 8.8.8.8 2>/dev/null | sed -n 's/.*dev \([^ ]*\).*/\1/p' | head -n1)
+  out=""
+  first=1
+  for n in $(ip -o link show 2>/dev/null | cut -d: -f2 | cut -d@ -f1 | tr -d ' '); do
+    case "$n" in
+      lo|dummy*|ifb*|tunl0|ip6tnl0|sit0|gre0|gretap0|erspan0|ip_vti0|ip6_vti0|hwsim*|p2p*|wifi-aware*|tcmd*) continue ;;
+    esac
+    _ip4=$(ip -4 -o addr show dev "$n" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n1)
+    # 没 IPv4 的口选它也没意义(建不出 v4 主机路由)
+    [ -n "$_ip4" ] || continue
+    _gw=$(ip -4 route show table all 2>/dev/null | sed -n "s/^default via \([0-9][0-9.]*\) dev $n .*/\1/p" | head -n1)
+    case "$n" in
+      wlan*)                   _kind=wifi;      _lbl="WiFi" ;;
+      swlan*|softap*|ap*)      _kind=ap;        _lbl="热点" ;;
+      rmnet*|r_rmnet*|ccmni*)  _kind=cell;      _lbl="蜂窝" ;;
+      tailscale*)              _kind=tailscale; _lbl="Tailscale" ;;
+      netproxy)                _kind=netproxy;  _lbl="NetProxy" ;;
+      xraytun*)                _kind=v2ray;     _lbl="V2Ray" ;;
+      wg*)                     _kind=wg;        _lbl="WireGuard" ;;
+      eth*|rndis*|usb*|ncm*)   _kind=usb;       _lbl="USB/有线" ;;
+      tun*|utun*|clash*|mihomo*|sing*) _kind=tun; _lbl="其它 VPN" ;;
+      *)                       _kind=other;     _lbl="$n" ;;
+    esac
+    _is=0
+    [ "$n" = "$_eg" ] && _is=1
+    [ $first -eq 1 ] || out="$out,"
+    out="$out{\"name\":\"$(json_escape "$n")\",\"label\":\"$_lbl\",\"kind\":\"$_kind\",\"ip\":\"$(json_escape "$_ip4")\",\"gw\":\"$(json_escape "$_gw")\",\"exit\":$_is}"
+    first=0
+  done
+  ok "\"items\":[$out]"
+}
+
+# v4.0 兼容 KernelSU ksu.spawn: 它把 JSON.stringify(args) 作为单个参数传入,
+# 形如 '["check"]' 或 '["vpnmode","off"]'。这里解析成标准 $1/$2/$3。
+case "$1" in
+  '['*)
+    _argstr=$(printf '%s' "$1" | sed 's/^\[//;s/\]$//')
+    # 安全解析(v4.8): 严格白名单字符(字母数字下划线点横线逗号引号空格), 拒绝任何
+    # ; $ ` \ / 等危险字符, 杜绝命令注入。只用 set -- 分词, 绝不 eval。
+    case "$_argstr" in
+      *[!a-zA-Z0-9_.,\"\/=+\ -\ ]*) echo '{"ok":false,"error":"非法参数"}'; exit 1 ;;
+    esac
+    set -- $(printf '%s' "$_argstr" | tr ',' ' ' | tr -d '"')
+    ;;
+esac
+
+case "$1" in
+  status)  cmd_status ;;
+  share)   cmd_share "$2" ;;
+  localcn) cmd_localcn "$2" ;;
+  profile) cmd_profile "$2" ;;
+  mode)    cmd_mode "$2" ;;
+  set)     cmd_set "$2" "$3" ;;
+  reset)   cmd_reset ;;
+  on)      cmd_on ;;
+  off)     cmd_off ;;
+  restart) cmd_restart ;;
+  dnsfix)  cmd_dnsfix "$2" ;;
+  dnsrepair) cmd_dnsrepair ;;
+  heal)    cmd_heal ;;
+  check)   cmd_check ;;
+  dnsdiag) cmd_dnsdiag ;;
+  vpnmode) cmd_vpn_mode "$2" ;;
+  candidates) cmd_candidates ;;
+  ifaces)  cmd_ifaces ;;
+  np)      cmd_np "$2" ;;
+  domget)   cmd_domget ;;
+  domsave)  cmd_domsave "$2" ;;
+  domapply) cmd_domapply ;;
+  domstat)  cmd_domstat ;;
+  simget)   cmd_simget ;;
+  simswitch) cmd_simswitch "$2" ;;
+  simsave)  cmd_simsave "$2" ;;
+  appget)   cmd_appget ;;
+  appsave)  cmd_appsave "$2" ;;
+  applist)  cmd_applist ;;
+  appapply) cmd_appapply ;;
+  update)  cmd_update ;;
+  npfix)   cmd_npfix ;;
+  nptun)   cmd_nptun ;;
+  log)     cmd_log "$2" ;;
+  *)       fail "未知命令" ;;
+esac

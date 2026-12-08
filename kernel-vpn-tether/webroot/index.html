@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+  <meta http-equiv="Pragma" content="no-cache">
+  <meta http-equiv="Expires" content="0">
+  <title>手机DNS管理</title>
+  <link rel="stylesheet" href="./styles2.css?v=9">
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="brand-dot"></span><h1>手机DNS管理 <span class="ver">v7.2</span></h1></div>
+    <button id="btn-refresh" class="icon" title="刷新" aria-label="刷新">⟳</button>
+  </header>
+
+  <div id="notice" class="notice hidden"></div>
+  <div id="diag" style="display:none"></div>
+
+  <!-- 修复入口唯一: 顶部这一条。DNS 异常时它会自己变红并写明原因, 不再另弹警示条 -->
+  <button id="btn-heal-top" class="heal-bar" type="button">
+    <span class="heal-txt"><b>一键修复网络</b><i id="heal-sub">上不了网 / DNS 变红时点这里，手机端自动完成</i></span>
+    <span class="heal-go" id="heal-go">开始</span>
+  </button>
+
+  <!-- ============ 状态 ============ -->
+  <div class="section-title">运行状态 <span class="sub">实时</span></div>
+  <div class="facts">
+    <div><span>内核</span><b id="v-core">-</b></div>
+    <div><span>热点</span><b id="v-tethers">-</b></div>
+    <div><span>DNS</span><b id="v-dns">-</b></div>
+  </div>
+
+  <div class="check-card" id="check-card">
+    <div class="check-head"><span><b>网络体检</b> <i>现场实测</i></span><button id="btn-check" class="mini" type="button">重新体检</button></div>
+    <div id="check-body" class="check-body">
+      <div class="check-row"><span>守护进程</span><b id="ck-daemon">检查中…</b></div>
+      <div class="check-row"><span>隧道出口</span><b id="ck-tunnel">检查中…</b></div>
+      <div class="check-row"><span>国内直连表</span><b id="ck-cn">检查中…</b></div>
+      <div class="check-row"><span>国内 IP 走向</span><b id="ck-cnpath">检查中…</b></div>
+      <div class="check-row"><span>国外 IP 走向</span><b id="ck-gwpath">检查中…</b></div>
+      <div class="check-row"><span>应用直连</span><b id="ck-app">检查中…</b></div>
+      <div class="check-row"><span>DNS 解析</span><b id="ck-dns">检查中…</b></div>
+      <div class="check-row" id="ck-fo-row"><span>故障降级</span><b id="ck-fo">检查中…</b></div>
+    </div>
+    <div class="check-foot" id="check-foot">任一项变红点顶部「一键修复」即可。</div>
+  </div>
+
+  <!-- ============ 核心开关 ============ -->
+  <div class="section-title">核心开关 <span class="sub">网络出口与 DNS</span></div>
+
+  <div class="switch-card vpnmode-card">
+    <div class="switch-info">
+      <div class="switch-title">内核 VPN 模式 <span class="count" id="vm-current">-</span></div>
+      <div class="switch-desc" id="vm-desc">自动识别三内核，谁在跑用谁</div>
+    </div>
+    <select id="vpn-mode-select" class="vm-select" aria-label="内核 VPN 模式"></select>
+  </div>
+
+  <div class="switch-card">
+    <div class="switch-info"><div class="switch-title">智能分流</div><div class="switch-desc" id="smart-desc">国内走国内网络，国外自动走 VPN</div></div>
+    <button id="smart-toggle" class="toggle" role="switch" aria-label="智能分流"><span></span></button>
+  </div>
+
+  <div class="switch-card">
+    <div class="switch-info"><div class="switch-title">DNS 防污染</div><div class="switch-desc" id="dns-desc">保护 FB / X / VPS IP 不被污染</div></div>
+    <button id="dns-toggle" class="toggle" role="switch" aria-label="DNS防污染"><span></span></button>
+  </div>
+
+  <details class="more">
+    <summary>更多开关 <span class="sub">热点 · 核心 · IP 表</span></summary>
+    <div class="switch-card">
+      <div class="switch-info"><div class="switch-title">共享 VPN 给热点</div><div class="switch-desc" id="share-desc">连接热点的人走 VPN</div></div>
+      <button id="share-toggle" class="toggle" role="switch" aria-label="共享热点"><span></span></button>
+    </div>
+    <div class="switch-card">
+      <div class="switch-info"><div class="switch-title">NetProxy 核心</div><div class="switch-desc" id="np-desc">检测中…</div></div>
+      <button id="np-toggle" class="toggle" role="switch" aria-label="NetProxy核心"><span></span></button>
+    </div>
+    <div class="switch-card">
+      <div class="switch-info"><div class="switch-title">国内 IP 表 <span id="ip-total" class="count">-</span></div><div class="switch-desc" id="upd-hint">读取中…</div></div>
+      <button id="btn-update" class="mini">更新</button>
+    </div>
+  </details>
+
+  <!-- ============ 蜂窝直连（合并区） ============ -->
+  <div class="section-title">蜂窝直连 <span class="sub">保底通道 · 走手机卡，不带 VPN</span></div>
+  <p class="tip">下面三项都是<b>保底直连</b>：流量走手机卡蜂窝网络，绕过 VPN 与软路由。模块异常或关闭时，会自动交还原生上网。</p>
+
+  <!-- 按应用 -->
+  <details class="advanced" id="app-box">
+    <summary><span class="s-ico">▦</span>按应用 <span class="count" id="app-count">0</span></summary>
+    <p class="hint">国内 App 若被解析到海外节点会导致登录失败。勾选后该 App 全部流量走手机卡，不受 VPN 影响。</p>
+    <div class="ifaces" id="app-preset"></div>
+    <div class="add-row">
+      <input id="app-input" type="text" autocomplete="off" spellcheck="false" placeholder="包名，如 com.taobao.idlefish">
+      <button id="btn-appadd" class="primary">添加</button>
+      <button id="btn-appscan" class="mini">扫描已装应用</button>
+    </div>
+    <input id="app-search" type="text" autocomplete="off" spellcheck="false" placeholder="搜索软件名称或包名">
+    <div id="app-all" class="applist"></div>
+    <div id="app-rules" class="rules"></div>
+  </details>
+
+  <!-- 按域名 -->
+  <details class="advanced" id="dom-box">
+    <summary><span class="s-ico">◎</span>按域名 <span class="count" id="dom-count">0</span></summary>
+    <p class="hint">填域名 → 选出口，<b>即时生效</b>。多个域名互为备份，哪个不通自动跳过。不依赖上面的开关。</p>
+    <div class="add-row">
+      <input id="dom-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="chatgpt.com 或 a.com,b.com">
+      <select id="dom-iface"></select>
+      <button id="btn-domadd" class="primary">生效</button>
+    </div>
+    <div id="iface-list" class="ifaces"></div>
+    <div id="dom-rules" class="rules"></div>
+    <details class="inner">
+      <summary>批量编辑</summary>
+      <p class="hint">一行一条 <code>域名=网口</code>。通道：<b>cell</b>(蜂窝直连/手机卡)、<b>vpn</b>、<b>wlan</b>、<b>block</b>、<b>direct</b>，或直接写网口名。</p>
+      <textarea id="dom-text" spellcheck="false" placeholder="wa.me=cell&#10;chatgpt.com=vpn&#10;example.com=tailscale0"></textarea>
+      <div class="row"><button id="btn-domsave">保存并应用</button><button id="btn-domreload" class="mini">重新读取</button></div>
+    </details>
+  </details>
+
+  <!-- ============ 维护 ============ -->
+  <div class="section-title">维护 <span class="sub">修复 · 重启 · 日志</span></div>
+  <details class="advanced">
+    <summary><span class="s-ico">⚙</span>维护工具</summary>
+    <div class="row">
+      <button id="btn-restart">重启守护</button>
+      <button id="btn-reset" class="danger">恢复默认</button>
+    </div>
+    <p class="hint">修复网络请用顶部「一键修复网络」。这里只做重启与恢复默认。</p>
+  </details>
+
+  <details class="logs">
+    <summary><span class="s-ico">☷</span>运行日志</summary>
+    <pre id="log">点下面的按钮加载。</pre>
+    <button id="btn-log" class="logbtn">刷新日志</button>
+  </details>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+  (function(){
+    window.addEventListener('DOMContentLoaded', function(){
+      setTimeout(function(){
+        var box = document.getElementById('diag');
+        if(!box) return;
+        var problems = [];
+        if(typeof window.ksu === 'undefined') problems.push('无 ksu 桥接(请在 KernelSU 管理器内打开)');
+        if(!window.__app2Ready) problems.push('app2.js 未加载');
+        if(problems.length){
+          box.style.display = 'block';
+          box.className = 'notice';
+          box.textContent = '【面板异常】' + problems.join('；') + '。请完全关闭 KernelSU 管理器后重新打开。';
+        }
+      }, 2500);
+    });
+  })();
+  </script>
+  <script src="./appnames.js?v=3"></script>
+  <script src="./app2.js?v=13"></script>
+</body>
+</html>
