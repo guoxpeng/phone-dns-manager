@@ -1,7 +1,7 @@
 id=kernel-vpn-tether
 name=手机DNS管理
-version=v7.2
-versionCode=60
+version=v7.3
+versionCode=61
 author=阿修
 description=手机DNS管理 v7.2 — 三内核(V2Ray/NetProxy/Tailscale)自适应 + DNS防污染 + 国内直连 + 蜂窝保底直连 + 出国本地上网/Tailscale回家。国内网站走国内网络，国外走VPN，FB/X/VPS IP不污染。断网自动修复，关闭模块完全还原生上网。
 webuiIcon=webroot/icon.svg
