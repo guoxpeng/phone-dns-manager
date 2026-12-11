@@ -75,12 +75,12 @@ while :; do
   #         恢复 → 自动撤 KVT_FO(交还隧道DNS)。全程不依赖主守护存活。
   # ============================================================
   # 只在"确实存在53劫持"时才做事, 平时零开销
-  _hij=$(iptables -t nat -S OUTPUT 2>\/dev\/null | grep -cE 'dport 53 -j (shellscaled_dns|REDIRECT --to-ports 1053)')
+  _hij=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -cE 'dport 53 -j (shellscaled_dns|REDIRECT --to-ports 1053)')
   if [ "$_hij" -eq 0 ]; then
     # 没有劫持 → 若 KVT_FO 还在(降级残留)则撤掉, 恢复正常分流
-    if iptables -t nat -S OUTPUT 2>\/dev\/null | grep -q -- '-j KVT_FO'; then
-      i=0; while [ $i -lt 5 ] && iptables -t nat -D OUTPUT -j KVT_FO 2>\/dev\/null; do i=$((i+1)); done
-      printf '%s DNS生命线: 无劫持链, 撤除KVT_FO放行\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>\/dev\/null
+    if iptables -t nat -S OUTPUT 2>/dev/null | grep -q -- '-j KVT_FO'; then
+      i=0; while [ $i -lt 5 ] && iptables -t nat -D OUTPUT -j KVT_FO 2>/dev/null; do i=$((i+1)); done
+      printf '%s DNS生命线: 无劫持链, 撤除KVT_FO放行\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>/dev/null
     fi
     continue
   fi
@@ -109,9 +109,9 @@ while :; do
   fi
   if [ "$_ok" = "1" ]; then
     # 1053 正常 → 撤 KVT_FO, 让隧道DNS接管
-    if iptables -t nat -S OUTPUT 2>\/dev\/null | grep -q -- '-j KVT_FO'; then
-      i=0; while [ $i -lt 5 ] && iptables -t nat -D OUTPUT -j KVT_FO 2>\/dev\/null; do i=$((i+1)); done
-      printf '%s DNS生命线: 1053恢复正常, 撤除KVT_FO放行\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>\/dev\/null
+    if iptables -t nat -S OUTPUT 2>/dev/null | grep -q -- '-j KVT_FO'; then
+      i=0; while [ $i -lt 5 ] && iptables -t nat -D OUTPUT -j KVT_FO 2>/dev/null; do i=$((i+1)); done
+      printf '%s DNS生命线: 1053恢复正常, 撤除KVT_FO放行\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>/dev/null
     fi
     continue
   fi
@@ -159,21 +159,21 @@ while :; do
 
   # v4.8: 尊重主守护的FO状态 —— 主守护fo_exit(有VPN)后FO_STATUS=0, 这里不能重建KVT_FO。
   # 只有主守护明确判定"无隧道降级"(FO=1)且链丢了才补。这样避免和fo_exit打架。
-  [ "$(cat \/data\/adb\/kvt.failopen 2>\/dev\/null)" = "1" ] || continue
-  _first=$(iptables -t nat -S OUTPUT 2>\/dev\/null | sed -n '2p')
+  [ "$(cat /data/adb/kvt.failopen 2>/dev/null)" = "1" ] || continue
+  _first=$(iptables -t nat -S OUTPUT 2>/dev/null | sed -n '2p')
   case "$_first" in
     *"-j KVT_FO"*) continue ;;
   esac
-  _has=$(iptables -t nat -S KVT_FO 2>\/dev\/null | grep -c -- 'dport 53 -j ACCEPT')
+  _has=$(iptables -t nat -S KVT_FO 2>/dev/null | grep -c -- 'dport 53 -j ACCEPT')
   if [ "$_has" -ge 2 ]; then
-    iptables -t nat -D OUTPUT -j KVT_FO 2>\/dev\/null
+    iptables -t nat -D OUTPUT -j KVT_FO 2>/dev/null
     iptables -t nat -I OUTPUT $(_dl_fo_pos) -j KVT_FO 2>/dev/null
   else
-    iptables -t nat -N KVT_FO 2>\/dev\/null
-    iptables -t nat -F KVT_FO 2>\/dev\/null
-    iptables -t nat -A KVT_FO -p udp --dport 53 -j ACCEPT 2>\/dev\/null
-    iptables -t nat -A KVT_FO -p tcp --dport 53 -j ACCEPT 2>\/dev\/null
+    iptables -t nat -N KVT_FO 2>/dev/null
+    iptables -t nat -F KVT_FO 2>/dev/null
+    iptables -t nat -A KVT_FO -p udp --dport 53 -j ACCEPT 2>/dev/null
+    iptables -t nat -A KVT_FO -p tcp --dport 53 -j ACCEPT 2>/dev/null
     iptables -t nat -I OUTPUT $(_dl_fo_pos) -j KVT_FO 2>/dev/null
   fi
-  printf '%s DNS生命线: 修复KVT_FO链首\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>\/dev\/null
+  printf '%s DNS生命线: 修复KVT_FO链首\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>/dev/null
 done

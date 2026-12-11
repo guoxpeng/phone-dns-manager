@@ -49,7 +49,7 @@ SC=/data/adb/kvt.stat
 
 # 读守护写的状态缓存: 纯 shell 内建循环, 零 fork
 load_cache() {
-  S_ts=0; S_vpn=""; S_core=""; S_np=""; S_tethers=""; S_up="-"
+  S_ts=0; S_vpn=""; S_core=""; S_np=""; S_tethers=""; S_up="-"; S_usbstate="-1"
   S_cn4=0; S_cn6=0; S_rules=0; S_cnrule=0; S_chains=0
   S_localcn=0; S_dnsmode=""; S_dnsup=""; S_region=""; S_pid=0; S_dom=0
   [ -f "$SC" ] || return 1
@@ -60,6 +60,7 @@ load_cache() {
       core)    S_core=$v ;;
       np)      S_np=$v ;;
       tethers) S_tethers=$v ;;
+      usbstate) S_usbstate=$v ;;
       up)      S_up=$v ;;
       cn4)     S_cn4=$v ;;
       cn6)     S_cn6=$v ;;
@@ -81,12 +82,14 @@ load_cache() {
 # 配置项一次读完(原来是 7 次 grep -m1, 每次一个进程)
 load_conf() {
   C_MODE=global; C_SHARE=1; C_LOCALCN=0; C_DNSFIX=1; C_DNSMODE=dnat; C_RGAUTO=1; C_VPNMODE=auto
+  C_USBTETHER=0
   [ -f "$CONF" ] || return 0
   while IFS='=' read -r k v; do
     case "$k" in
       MODE)        [ -n "$v" ] && C_MODE=$v ;;
       VPN_MODE)    [ -n "$v" ] && C_VPNMODE=$v ;;
       SHARE)       [ -n "$v" ] && C_SHARE=$v ;;
+      USB_TETHER)  [ -n "$v" ] && C_USBTETHER=$v ;;
       LOCAL_CN)    [ -n "$v" ] && C_LOCALCN=$v ;;
       DNS_FIX)     [ -n "$v" ] && C_DNSFIX=$v ;;
       DNS_MODE)    [ -n "$v" ] && C_DNSMODE=$v ;;
@@ -103,7 +106,7 @@ cmd_status() {
   # 原来每次都现场跑 settings/getprop/iptables/ping(1.5~2.2 秒)。守护每 2 秒本来就在算,
   # 把结果放 /data/adb/kvt.stat, 面板只读文件(≈10ms); 只在这文件过期或守护没跑时才现场算。
   if load_cache && [ $((now - S_ts)) -le 30 ]; then
-    tunnel="$S_vpn"; core="$S_core"; np="$S_np"; tethers="$S_tethers"; up="$S_up"
+    tunnel="$S_vpn"; core="$S_core"; np="$S_np"; tethers="$S_tethers"; up="$S_up" usbstate="$S_usbstate"
     localcnroutes=$(( ${S_cn4:-0} + ${S_cn6:-0} ))
     rules="$S_rules"; cnrule="$S_cnrule"; chains="$S_chains"
     dnsmode="$S_dnsmode"; dnsup="$S_dnsup"; region="$S_region"
@@ -143,6 +146,8 @@ cmd_status() {
   # ---- 2) 配置项 ----
   load_conf
   mode=$C_MODE; share=$C_SHARE; localcn=$C_LOCALCN; dnsfix=$C_DNSFIX
+  usbtether=$C_USBTETHER
+  case "$usbtether" in ''|*[!0-9]*) usbtether=0 ;; esac
   pnmode=$C_DNSMODE; rgauto=$C_RGAUTO; vpnmode=$C_VPNMODE
   case "$localcn" in ''|*[!0-9]*) localcn=0 ;; esac
   case "$dnsfix"  in ''|*[!0-9]*) dnsfix=1 ;; esac
@@ -219,7 +224,7 @@ cmd_status() {
   case "$DNS_STATE" in protected) _ck_dnsok=1 ;; *) _ck_dnsok=0 ;; esac
   _ck_cnok=0; [ "${ip4n:-0}" -ge 5500 ] 2>/dev/null && _ck_cnok=1
 
-  ok "\"version\":\"$(json_escape "$ver")\",\"mode\":\"$(json_escape "$mode")\",\"vpnMode\":\"$(json_escape "$vpnmode")\",\"share\":$share,\"ckDaemon\":$dcount,\"ckTunok\":$_ck_tunok,\"ckCnok\":$_ck_cnok,\"ckCnpath\":$_ck_cnpath,\"ckGwpath\":$_ck_gwpath,\"ckApprule\":$_ck_apprule,\"ckAppok\":$([ "$_ck_apprule" -gt 0 ] && echo 1 || echo 0),\"ckDnsok\":$_ck_dnsok,\"ckFo\":$_ck_fo,\"dnsFix\":$dnsfix,\"pnMode\":\"$(json_escape "$pnmode")\",\"region\":\"$(json_escape "$region")\",\"regionAuto\":$rgauto,\"strategy\":\"$strategy\",\"ipv4\":$ip4n,\"ipv6\":$ip6n,\"ipTotal\":$((ip4n+ip6n)),\"dnsUpstream\":\"$(json_escape "$dnsup")\",\"dnsMode\":\"$(json_escape "$dnsmode")\",\"dnsSpec\":\"$(json_escape "$dnsspec")\",\"ytIP\":\"$(json_escape "$yt")\",\"dnsState\":\"$(json_escape "$DNS_STATE")\",\"realIP\":\"$(json_escape "$_real")\",\"localCN\":$localcn,\"localCNRoutes\":$localcnroutes,\"dom\":${S_dom:-0},\"tunnel\":\"$(json_escape "$tunnel")\",\"core\":\"$(json_escape "$core")\",\"netproxy\":\"$(json_escape "$np")\",\"npState\":\"$(json_escape "$nprun")\",\"tethers\":\"$(json_escape "$tethers")\",\"upstream\":\"$(json_escape "$up")\",\"cnDirect\":$cn,\"cnRoutes\":$cnroutes,\"armed\":$armed,\"fallback\":$fb,\"daemon\":$dcount,\"rules\":$rules,\"cnRule\":$cnrule,\"chains\":$chains,\"config\":{}"
+  ok "\"version\":\"$(json_escape "$ver")\",\"mode\":\"$(json_escape "$mode")\",\"vpnMode\":\"$(json_escape "$vpnmode")\",\"share\":$share,\"usbtether\":$usbtether,\"usbState\":${usbstate:--1},\"ckDaemon\":$dcount,\"ckTunok\":$_ck_tunok,\"ckCnok\":$_ck_cnok,\"ckCnpath\":$_ck_cnpath,\"ckGwpath\":$_ck_gwpath,\"ckApprule\":$_ck_apprule,\"ckAppok\":$([ "$_ck_apprule" -gt 0 ] && echo 1 || echo 0),\"ckDnsok\":$_ck_dnsok,\"ckFo\":$_ck_fo,\"dnsFix\":$dnsfix,\"pnMode\":\"$(json_escape "$pnmode")\",\"region\":\"$(json_escape "$region")\",\"regionAuto\":$rgauto,\"strategy\":\"$strategy\",\"ipv4\":$ip4n,\"ipv6\":$ip6n,\"ipTotal\":$((ip4n+ip6n)),\"dnsUpstream\":\"$(json_escape "$dnsup")\",\"dnsMode\":\"$(json_escape "$dnsmode")\",\"dnsSpec\":\"$(json_escape "$dnsspec")\",\"ytIP\":\"$(json_escape "$yt")\",\"dnsState\":\"$(json_escape "$DNS_STATE")\",\"realIP\":\"$(json_escape "$_real")\",\"localCN\":$localcn,\"localCNRoutes\":$localcnroutes,\"dom\":${S_dom:-0},\"tunnel\":\"$(json_escape "$tunnel")\",\"core\":\"$(json_escape "$core")\",\"netproxy\":\"$(json_escape "$np")\",\"npState\":\"$(json_escape "$nprun")\",\"tethers\":\"$(json_escape "$tethers")\",\"upstream\":\"$(json_escape "$up")\",\"cnDirect\":$cn,\"cnRoutes\":$cnroutes,\"armed\":$armed,\"fallback\":$fb,\"daemon\":$dcount,\"rules\":$rules,\"cnRule\":$cnrule,\"chains\":$chains,\"config\":{}"
 }
 
 cmd_set() {
@@ -340,6 +345,35 @@ cmd_share() {
     sh "$KVT" off >/dev/null 2>&1
   fi
   ok "\"share\":$v"
+}
+
+# v7.30 USB 网络共享开关
+#   1 = 接管 USB 共享口(rndis/ncm/usbX), 给电脑做 VPN 转发(与热点共享同一套逻辑)
+#   0 = 不接管(默认)。不接管时插拔数据线对本机分流零影响, 也不会触发规则重建。
+cmd_usbtether() {
+  v="$1"
+  case "$v" in 0|1) ;; *) fail "参数只能是 0 或 1"; return 1 ;; esac
+  write_conf USB_TETHER "$v"
+  # 守护每轮都会热重载 conf(见 kvt.sh watch_loop), 这里不用重启。
+  # 但切到 1 时如果当前已经有 USB 共享口, 需要让守护立刻重新识别一次 TETHERS。
+  # 做法: 摘掉状态锁里的 pid 让看门狗在 20 秒内拉起新守护(新守护会重读 conf)。
+  if [ "$v" = "1" ]; then
+    _wp=$(cat /data/adb/kvt-watch.lock/pid 2>/dev/null)
+    [ -n "$_wp" ] && kill "$_wp" 2>/dev/null
+    # v7.36: 打开时一并拉起系统的「热点与共享」设置页。
+    #   原因(实测): Android 系统的 USB 网络共享开关【无法】用 shell/root 打开 ——
+    #     cmd tethering 无实现; service call tethering 调 setUsbTetheringEnabled
+    #     返回 "Attempt to invoke"(TETHER_PRIVILEGED 是 signature 权限, root 和
+    #     system(uid=1000) 都被拒); 手改 USB gadget configfs 会切断 ADB 且与
+    #     TetheringManager 抢同一个 gadget。
+    #   唯一安全路径: 引导用户到系统设置里点开 USB 网络共享。
+    #   实测 action android.settings.TETHER_SETTINGS 可正常拉起
+    #   (com.android.settings.Settings$TetherSettingsActivity)。
+    am start -a android.settings.TETHER_SETTINGS >/dev/null 2>&1
+    ok "\"usbtether\":1,\"settings\":\"opened\""
+  else
+    ok "\"usbtether\":0"
+  fi
 }
 
 cmd_mode() {
@@ -767,6 +801,7 @@ esac
 case "$1" in
   status)  cmd_status ;;
   share)   cmd_share "$2" ;;
+  usbtether) cmd_usbtether "$2" ;;
   localcn) cmd_localcn "$2" ;;
   profile) cmd_profile "$2" ;;
   mode)    cmd_mode "$2" ;;
