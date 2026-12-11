@@ -20,6 +20,7 @@ DNS_UP_FILE=/data/adb/kvt.dnsup     # 记住当前真正在用的 DNS 上游(面
 MODDIR=/data/adb/modules/kernel-vpn-tether
 CNLIST="$MODDIR/bin/china-v4.txt"   # gaoyifan/china-operator-ip, BGP+CI 每日更新
 CNLIST6="$MODDIR/bin/cn-v6.txt"     # 同项目 IPv6 表
+CNLIST_EXTRA="$MODDIR/bin/cn-extra.txt"   # v7.8 用户自定义补充段(不被每日更新覆盖)
 
 #---------------- 默认配置(/data/adb/kvt.conf 可覆盖) ----------------
 VPN_IF=""                 # 手工指定隧道接口, 留空=自动按 CORES 优先级
@@ -47,6 +48,8 @@ SHARE=1                   # 1=把 VPN 共享给热点/其它设备; 0=只做本�
                           # 注意: SHARE 与 MODE 独立! 关共享不会影响本机无感分流
 TABLE_FB=1602             # 智能模式: "连不上"目标 IP 的动态 VPN 路由表
 FB_PREF=7980              # 智能模式回退规则优先级(高于主表)
+GLOBAL_TABLE=1607         # 全局路由表: MODE=global 时本机流量走VPN(内含LAN throw)
+GLOBAL_PREF=9900          # 全局路由规则优先级(高于10001/10050/10500/11000, 低于local)
 LOCAL_CN=1                # 1=本机也分流: 国内网站直连(绕过VPN出口),国外才走VPN
 LOCAL_CN_TABLE=1603       # 本机国内直连专用表(与热点的1601分开)
 LOCAL_CN_PREF=10500       # 本机国内直连规则优先级(必须小于VPN的13001; 避开 netd 的 10000/11000/12000)
@@ -157,12 +160,12 @@ ap_iface() {
 }
 
 current_uplink() {
-  # v7.0 重写: 物理出口 = Android 框架认定的"活跃默认网络"接口。
-  # 背景: 手机内核VPN常开时, ip route get 8.8.8.8 必然命中隧道口(tailscale0/netproxy),
-  #   旧逻辑 fallback 到 table1603 第一条 -> 拿到"上次建表用的口",
-  #   结果连着家里VPN WiFi 却判成流量卡, 国内流量全走流量卡(实测 bug)。
-  # 活跃默认网络 = 用户当前真正在用的上网方式(WiFi/蜂窝), 不受VPN策略路由影响。
-  # 防假连接: Android 不会把"无网WiFi"设为活跃默认, 且必须该口有IPv4+默认路由。
+  # v7.5 合并版: dumpsys活跃网络(准确反映用户当前用的网络) + ARP邻居可达性验证(修复假连接WiFi)。
+  # 背景: 纯dumpsys方案在"WiFi假连接"(有IP+有默认路由但网关不通)时会误选该口,
+  #   国内直连表指向死网关 → 国内App全部 Connection reset(实测踩到);
+  #   而纯内核选路(ip route get)在VPN全局接管时命中tun口, 分不清物理出口。
+  # 合并: dumpsys拿活跃网络 → 用 ip neigh 的ARP状态秒验网关是否真的活着 → 不可用则回退。
+  # 注意: 不用 ping(死网关要1秒超时, 拖慢1秒轮询的主循环); ARP查询是本地内核, 零延迟零耗电。
   _phys_ok() {
     case "$1" in
       lo|dummy*|ifb*|tunl0|ip6tnl0|sit0|gre*|erspan*|ip_vti*|ip6_vti*|tcmd*|p2p*|wifi-aware*|netproxy|xraytun*|tailscale*|clash*|mihomo*|sing*|wg*|tun*|utun*|vpn*|zt*|warp*) return 1 ;;
@@ -171,21 +174,44 @@ current_uplink() {
     esac
   }
   _has_gw() { ip -4 route show table all 2>/dev/null | grep -q "default .*dev $1 "; }
-  # ① Android 活跃默认网络的接口(最准)。顺带缓存 netId 供切网指纹用。
+  # 网关是否真的活着: 查ARP邻居状态(REACHABLE/STALE/DELAY=活, FAILED/INCOMPLETE=假连接)
+  _gw_alive() {
+    [ -n "$1" ] || return 1
+    _ga_gw=$(ip -4 route show table all 2>/dev/null | sed -n "s/^default via \([0-9][0-9.]*\) dev $1 .*/\1/p" | head -n1)
+    [ -n "$_ga_gw" ] || return 1
+    # 蜂窝网关是同网段的运营商侧地址, ARP不一定有 → 用路由可达性兜底
+    case "$1" in
+      rmnet*|r_rmnet*|ccmni*)
+        ip route get "$_ga_gw" 2>/dev/null | grep -q "dev $1" && return 0
+        return 1 ;;
+    esac
+    _ga_st=$(ip neigh show "$_ga_gw" 2>/dev/null | awk '{print $NF}' | head -n1)
+    case "$_ga_st" in
+      REACHABLE|STALE|DELAY|PROBE) return 0 ;;
+      FAILED|INCOMPLETE|NOARP|INVALID) return 1 ;;
+    esac
+    # 没有ARP记录(可能刚连上还没解析): 保守认为可达, 不因ARP缺失而误杀正常网络
+    [ -z "$_ga_st" ] && return 0
+    return 1
+  }
+  # ① Android 活跃默认网络的接口(最准, 且不受VPN策略路由影响)
   _def=$(dumpsys connectivity 2>/dev/null | sed -n 's/.*Active default network: *\([0-9]*\).*/\1/p' | head -n1)
-  [ -n "$_def" ] && LAST_NETID="$_def"
   if [ -n "$_def" ]; then
     _dif=$(dumpsys connectivity 2>/dev/null | grep -m1 "network{$_def}" | sed -n 's/.*InterfaceName: *\([A-Za-z0-9_.-]*\).*/\1/p' | head -n1)
-    if _phys_ok "$_dif" && has_ipv4 "$_dif" && _has_gw "$_dif"; then printf '%s\n' "$_dif"; return 0; fi
+    if _phys_ok "$_dif" && has_ipv4 "$_dif" && _has_gw "$_dif" && _gw_alive "$_dif"; then
+      printf '%s\n' "$_dif"; return 0
+    fi
+    # 活跃口是假连接 → 继续往下找真正能用的物理口
   fi
-  # ② tethering 认定的 upstream(热点场景)
-  _u=$(tether_upstream 2>/dev/null | head -n1)
-  if _phys_ok "$_u" && has_ipv4 "$_u" && _has_gw "$_u"; then printf '%s\n' "$_u"; return 0; fi
-  # ③ 内核选路(命中隧道口则跳过)
+  # ② 内核选路(命中物理口时最准; 命中tun口则跳过)
   _eg=$(ip route get 8.8.8.8 2>/dev/null | head -n1 | sed -n 's/.*dev \([^ ]*\).*/\1/p')
-  if _phys_ok "$_eg" && has_ipv4 "$_eg" && _has_gw "$_eg"; then printf '%s\n' "$_eg"; return 0; fi
-  # ④ 兜底: 物理默认路由, 优先非wlan(避开假连接WiFi), 再wlan
+  if _phys_ok "$_eg" && has_ipv4 "$_eg" && _has_gw "$_eg" && _gw_alive "$_eg"; then printf '%s\n' "$_eg"; return 0; fi
+  # ③ tethering upstream(热点场景)
+  _u=$(tether_upstream 2>/dev/null | head -n1)
+  if _phys_ok "$_u" && has_ipv4 "$_u" && _has_gw "$_u" && _gw_alive "$_u"; then printf '%s\n' "$_u"; return 0; fi
+  # ④ 兜底: 物理默认路由, 优先网关真活着的, 再非wlan, 再wlan
   _devs=$(ip -4 route show table all 2>/dev/null | sed -n 's/^default .*dev \([^ ]*\).*/\1/p' | sort -u)
+  for d in $_devs; do if _phys_ok "$d" && has_ipv4 "$d" && _gw_alive "$d"; then printf '%s\n' "$d"; return 0; fi; done
   for d in $_devs; do if _phys_ok "$d" && has_ipv4 "$d"; then case "$d" in wlan*) ;; *) printf '%s\n' "$d"; return 0 ;; esac; fi; done
   for d in $_devs; do if _phys_ok "$d" && has_ipv4 "$d"; then printf '%s\n' "$d"; return 0; fi; done
   return 1
@@ -376,6 +402,10 @@ apply_cn_table() {
   GW=$(ip -4 route show table all 2>/dev/null | sed -n "s/^default via \([0-9][0-9.]*\) dev $U .*/\1/p" | head -n1)
   ip route flush table "$CN_TABLE" 2>/dev/null
   n=0
+  # v7.8: 合并 CNLIST(每日自动更新) + CNLIST_EXTRA(用户自定义补充, 不会被覆盖)
+  #       补充表用于"国内域名但CDN在列表外"的段(如字节系 182.242.x) 以及
+  #       必须直连的固定IP(如AI模型服务器) —— 否则这些流量会被判成国外走VPN。
+  { cat "$CNLIST" 2>/dev/null; cat "$CNLIST_EXTRA" 2>/dev/null; } | \
   while read -r cidr; do
     case "$cidr" in ""|"#"*) continue ;; esac
     if [ -n "$GW" ]; then
@@ -383,7 +413,7 @@ apply_cn_table() {
     else
       ip route add "$cidr" dev "$U" table "$CN_TABLE" 2>/dev/null && n=$((n+1))
     fi
-  done < "$CNLIST"
+  done
   ip rule show 2>/dev/null | grep -q "fwmark $MARK lookup $CN_TABLE" || \
     ip rule add fwmark "$MARK" lookup "$CN_TABLE" pref "$CN_PREF" 2>/dev/null
   [ "$n" -gt 0 ] && vt_log "国内直连表已建: $n 条 CIDR, 上游=$U"
@@ -488,12 +518,27 @@ apply_local_cn() {
       ip -6 -o addr show dev "$_vif" scope global 2>/dev/null | grep -qE 'inet6 (2|3|2001|240e|2408|2409)' && _anyv6=1 && break ;;
     esac
   done
-  if [ "$_have" -ge 5500 ] && [ "$_have6" -lt 100 ] && [ "$_anyv6" = "0" ] && \
-     [ "$_dev" = "$U" ] && [ "$_oldgw" = "$_gw" ] && \
+  # v7.3 修复: 旧条件要求 have6<100 且 anyv6=0, 但设备有蜂窝IPv6时表必然建满3493条,
+  # 条件永远不满足 → 每次调用都重建9700条(耗电元凶之一)。
+  # 新条件: v4表满 + 出口/网关一致 + 规则在 即可复用;
+  # IPv6 表的完整性交给自愈分支(有v6地址但v6表<100时单独重建), 不在这里重复要求。
+  # v7.8: 补充表(CNLIST_EXTRA)里的段必须也在表里 —— 补充表变了(用户加/删)也要重建,
+  #       否则新增的直连段永远不生效(如AI服务器IP、字节系CDN段)。
+  #       否则新增的直连段永远不生效(如AI服务器IP、字节系CDN段)。
+  # v7.10: 检查补充表的【全部】段(旧版只查第一条 → 后面新增的段漏检 → 永远不重建)
+  _extra_miss=0
+  if [ -s "$CNLIST_EXTRA" ]; then
+    _exall=$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$' "$CNLIST_EXTRA" 2>/dev/null)
+    [ -n "$_exall" ] || _exall=""
+    for _ex in $_exall; do
+      _exnet=$(printf '%s' "$_ex" | cut -d/ -f1)
+      ip route show table "$LOCAL_CN_TABLE" 2>/dev/null | grep -q "$_exnet" || { _extra_miss=1; break; }
+    done
+  fi
+  if [ "$_have" -ge 5500 ] && [ "$_dev" = "$U" ] && [ "$_oldgw" = "$_gw" ] && [ "$_extra_miss" = "0" ] && \
      ip rule show 2>/dev/null | grep -q "lookup $LOCAL_CN_TABLE"; then
     return 0
   fi
-
   # 国内 IPv6 出口: 自动找有真实全局 IPv6 的物理口(排除 Tailscale 的 fd7a: 和 link-local)
   # 用户场景: 家里软路由无 IPv6, 蜂窝 rmnet_dataX 才有 240e: 地址 → 国内 v6 走蜂窝, 不碰 VPS
   V6U="$V6_UPLINK"
@@ -530,7 +575,7 @@ apply_local_cn() {
   # 国内流量(含咸鱼等)静默落回 VPN 出口 = "服务器丢失"的根因。
   # 现在: 先用 replace 探网关(replace 不因旧路由已存在而失败), 只有通过才 flush
   # 并批量重建; 探测失败则保留旧表, 下轮重试, 绝不留空表。
-  _probe4=$(grep -v '^#' "$CNLIST" 2>/dev/null | grep . | head -n1)
+  _probe4=$( { grep -v '^#' "$CNLIST" 2>/dev/null; grep -v '^#' "$CNLIST_EXTRA" 2>/dev/null; } | grep . | head -n1)
   if [ -n "$_probe4" ]; then
     if ! ip route replace "$_probe4" via "$_gw" dev "$U" table "$LOCAL_CN_TABLE" 2>/dev/null; then
       [ $((TICK % 15)) -eq 1 ] && vt_log "本机国内直连: 网关 $_gw 暂不可达, 保留旧表等下轮(不flush)"
@@ -548,8 +593,10 @@ apply_local_cn() {
       # 生成用 sed 一次过: shell 里 while read + printf 循环 6000 次要 30 秒
       # (实测 mksh 每轮 ~5ms), 这才是"重启后一分多钟国内全走 VPN"的真凶。
       _bf=/data/adb/kvt-cn4.batch
-      sed -n "s|^\([0-9][0-9.]*/[0-9][0-9]*\)\$|route replace \1 via $_gw dev $U table $LOCAL_CN_TABLE|p" \
-        "$CNLIST" > "$_bf" 2>/dev/null
+      { cat "$CNLIST" 2>/dev/null; cat "$CNLIST_EXTRA" 2>/dev/null; } > /data/adb/kvt-cn4.src 2>/dev/null
+      sed -n "s|^\([0-9][0-9.]*/[0-9][0-9]*\)$|route replace \1 via $_gw dev $U table $LOCAL_CN_TABLE|p" \
+        /data/adb/kvt-cn4.src > "$_bf" 2>/dev/null
+      rm -f /data/adb/kvt-cn4.src 2>/dev/null
       # 必须 -force: 探路那条已经存在, 不加 -force 会在第一条就中止(整表只剩 1 条路由)
       ip -force -batch "$_bf" 2>/dev/null
       rm -f "$_bf" 2>/dev/null
@@ -1414,53 +1461,47 @@ fo_tunnel_ok() {
     "$VPN"|tailscale*|netproxy|xraytun*|tun*|wg*|sing*|clash*|mihomo*) return 0 ;;
   esac
 
-  # ② fwmark/mesh 分流模式: 默认路由不指向tun, 按内核检查核心进程存活
-  case "$VPN" in
-    netproxy)
-      # sing-box 进程必须在(进程死了tun就是黑洞); 用 netproxyctl 状态更准
-      pidof sing-box >/dev/null 2>&1 && return 0
-      np_state 2>/dev/null | grep -q 'running\|ready' && return 0
-      ;;
-    tailscale*)
-      # tailscaled 进程在 + MagicDNS(1053)在听 = 隧道与DNS上游都可用
-      pidof tailscaled >/dev/null 2>&1 || return 1
-      ss -lun 2>/dev/null | grep -q '127.0.0.1:1053' && return 0
-      ;;
-    xraytun*)
-      # xray 进程在
-      pidof xray >/dev/null 2>&1 && return 0
-      ;;
-  esac
+  # ② 8.8.8.8 没走隧道 = 隧道未在转发 → 一律判不可用。
+  # v7.16 修复: 这里原本按"核心进程存活 + 1053在听"兜底返回"可用", 那是恶性 bug ——
+  #   magicdns-proxy(shellscaled-web) 在 VPN 关闭 / 上游已断时仍常驻监听 1053,
+  #   于是误判"隧道已恢复" → fo_exit 把 DNS 劫持回 1053 死代理 → 全网断线。
+  #   实测矛盾(2026-12-10): 8.8.8.8 走 rmnet_data4(非隧道)、tailscaled 在跑、1053 在听,
+  #   旧版判"不可用"(保持 chinadns, 通) / 新版判"可用"(劫持 DNS, 断), 两版判定相反。
+  #   判"不可用"是安全的(fo_enter 保持 chinadns 独立双上游 119.29.29.29 + tls://8.8.8.8),
+  #   判"可用"才危险(DNS 进黑洞)。宁可保守, 不再按进程/端口兜底。
   return 1
 }
 
 # 进入降级: 让 DNS 绕过 shellscaled_dns 劫持, 走系统 DNS(WiFi/蜂窝原生)
 fo_enter() {
-  # v4.3 修复软重启断网: 无VPN时必须保留 KVT_FO 的 ACCEPT 保护链!
-  # 真相: shellscaled_dns 链(非本模块)有 REDIRECT --to-ports 1053, 软重启瞬间
-  #       magicdns-proxy(1053)还没起来, 若撤掉 KVT_FO → 所有DNS被送进死的1053 → 断网。
-  # KVT_FO 用 ACCEPT 在 nat OUTPUT 链首放行 53, 绕过 shellscaled 劫持, DNS 走系统原生。
-  # 早退条件: FO=1 + 链内容ACCEPT + KVT_FO是OUTPUT第一条规则。
-  # 若 shellscaled 把它自己的 REDIRECT 重新插到链首, 这里会检测到并重排。
-  _first=$(iptables -t nat -S OUTPUT 2>/dev/null | sed -n '2p')
-  if [ "$(cat "$FO_STATUS" 2>/dev/null)" = "1" ] && \
-     iptables -t nat -S "$FO_CHAIN" 2>/dev/null | grep -q -- 'dport 53 -j ACCEPT' && \
-     echo "$_first" | grep -q -- "-j $FO_CHAIN"; then
-    return 0
-  fi
-  # 1) 撤掉本模块的 DNAT / IPv6 REJECT
+  # v7.9 重写: 降级态不再由本函数插 KVT_FO(放行53)。
+  #   原因(实测): 本机SIM的运营商DNS(222.172.200.68/61.166.150.123)完全不能解析,
+  #     把53放行到系统DNS = 全网解析失败(用户反馈"关了VPN/关了WiFi还是不通");
+  #   且 KVT_FO 插在链首会抢在 chinadns 的 5353 REDIRECT 之前 → 域名分流失效。
+  #   正确做法: 降级态仍由 chinadns 接管DNS(它有独立双上游 119.29.29.29 + tls://8.8.8.8,
+  #     不依赖 1053); KVT_FO 只在 chinadns 也不可用时由 dns-lifeline 兜底。
+  # 1) 撤掉本模块的 DNAT。
+  #    IPv6 REJECT【只在 chinadns 不可用时】才撤 —— v7.23 修复:
+  #    这里原来无条件 dns_v6_reject_off, 而 chinadns-guard 每2秒又把它装回去,
+  #    两边打架(日志每4秒一条"补装 IPv6 DNS REJECT")。更重要的是: chinadns 活着时
+  #    撤掉 REJECT 会让解析器改走 IPv6 fe80::a:1 → 绕过 5353 的国内外分流
+  #    (实测 ip6tables 里累计698个包直通到路由器)。chinadns 在就必须保留 REJECT。
   dns_dnat_flush >/dev/null 2>&1
-  dns_v6_reject_off >/dev/null 2>&1
-  # 2) 建 KVT_FO ACCEPT 链(放行53, 绕开 shellscaled→1053 死代理)
-  iptables -t nat -N "$FO_CHAIN" 2>/dev/null
-  iptables -t nat -F "$FO_CHAIN" 2>/dev/null
-  iptables -t nat -A "$FO_CHAIN" -p udp --dport 53 -j ACCEPT 2>/dev/null
-  iptables -t nat -A "$FO_CHAIN" -p tcp --dport 53 -j ACCEPT 2>/dev/null
-  i=0
-  while [ $i -lt 5 ] && iptables -t nat -D OUTPUT -j "$FO_CHAIN" 2>/dev/null; do i=$((i+1)); done
-  iptables -t nat -I OUTPUT 1 -j "$FO_CHAIN" 2>/dev/null
-  echo 1 > "$FO_STATUS" 2>/dev/null
-  vt_log "DNS: 无VPN → KVT_FO放行53绕开shellscaled死代理, 保证软重启/切网不断网"
+  if ! pidof chinadns-ng >/dev/null 2>&1; then
+    dns_v6_reject_off >/dev/null 2>&1
+  fi
+  # 2) 确保 chinadns-ng 活着并装上 5353 分流链(chinadns-guard 也会做, 这里兜底)
+  if ! pidof chinadns-ng >/dev/null 2>&1; then
+    [ -x "$MODDIR/bin/chinadns-ng" ] && setsid "$MODDIR/bin/chinadns-ng" -b 127.0.0.1 -l 5353 \
+      -m "$MODDIR/bin/chnlist.txt" -c "udp://119.29.29.29" -t 'tls://1.1.1.1' \
+      -d gfw --timeout-sec 4 --cache 4096 -N </dev/null >/dev/null 2>&1 &
+    sleep 1
+  fi
+  # v7.13: 只在首次进入降级时记一次日志(原来每轮打印 → 每3秒刷屏, 耗电且淹没日志)
+  if [ "$(cat "$FO_STATUS" 2>/dev/null)" != "1" ]; then
+    vt_log "DNS: 无隧道 → 保持chinadns域名分流(独立双上游), 不再放行到不可用的运营商DNS"
+    echo 1 > "$FO_STATUS" 2>/dev/null
+  fi
 }
 
 # 退出降级: 隧道恢复, 重建本模块的 DNS 分流
@@ -1955,8 +1996,30 @@ cell_uplink() {
 }
 
 app_iface_auto() {
-  # v7.0: 保底直连强制走蜂窝(手机卡), 不再优先WiFi, 也不带VPN。
-  cell_uplink
+  # v7.17 按用户要求调整为【WiFi优先、蜂窝兜底】:
+  #   "连接到 WiFi 之后, 要走 WiFi 网络; 若 WiFi 不通, 再走流量。"
+  #   演进: v7.0 改成只认蜂窝 → 连着WiFi时表1605仍指向蜂窝网关, 流量不走WiFi;
+  #         v7.16 补回WiFi兜底但把蜂窝排在前面 → 同样是连WiFi却走流量。
+  #   现在: WiFi有IPv4网关就用WiFi, 否则回退蜂窝, 两者都没有才返回失败
+  #   (调用方 app_apply 拿不到网关会早退并保留旧规则, 不清空表)。
+  if [ -n "${APP_IF:-}" ]; then
+    if ip link show "$APP_IF" > /dev/null 2>&1 && [ -n "$(dom_gw_for "$APP_IF" 2>/dev/null)" ]; then
+      printf '%s\n' "$APP_IF"; return 0
+    fi
+    # 用户显式指定的网口不可用 → 返回失败, 不偷偷切换(避免紧急时走错网)
+    return 1
+  fi
+  # ① 优先 WiFi(局域网, Android 已验证的默认网络)
+  for _awi in $(list_ifaces); do
+    case "$_awi" in
+      wlan*)
+        if [ -n "$(dom_gw_for "$_awi" 2>/dev/null)" ]; then printf '%s\n' "$_awi"; return 0; fi ;;
+    esac
+  done
+  # ② WiFi 不可用(没连上 / 无IPv4网关) → 回退蜂窝(手机卡)
+  _aif=$(cell_uplink 2>/dev/null)
+  if [ -n "$_aif" ]; then printf '%s\n' "$_aif"; return 0; fi
+  return 1
 }
 
 # ---- v5.9: 蜂窝直连App的DNS例外 ----
@@ -1991,6 +2054,21 @@ nat_appdns_pos() {
     esac
   done
   printf '%s' "$_ap"
+}
+
+# v7.9 KVT_FO 插入位置: 必须在 chinadns 的 5353 REDIRECT 之后。
+#   否则 KVT_FO 的 ACCEPT 先命中 → 53 全部放行到系统DNS; 而本机运营商DNS实测不可解析,
+#   同时会绕过 chinadns 的域名分流(国内域名拿不到准确国内IP) → 分流失效/断网。
+nat_fo_pos() {
+  _fp=1
+  while :; do
+    _fl=$(iptables -t nat -S OUTPUT 2>/dev/null | sed -n "$((_fp+1))p")
+    case "$_fl" in
+      *"-j KVT_BOOT"*|*"-j KVT_FO"*|*"--to-ports 5353"*) _fp=$((_fp+1)) ;;
+      *) break ;;
+    esac
+  done
+  printf '%s' "$_fp"
 }
 # 给单个UID装直连DNS例外: ①nat DNAT到国内DNS ②mangle打mark绕过shellscaled二次劫持
 # v6.0关键修复: 旧版只有DNAT没有mark, DNAT后的包仍被shellscaled_dns REDIRECT到1053→海外IP,
@@ -2048,6 +2126,237 @@ app_lock() {
   return 0
 }
 app_unlock() { rmdir /data/adb/kvt-app.lock 2>/dev/null; }
+
+# ==================== 本机 App 智能回退(默认国内, 不通才走VPN) ====================
+# v7.1 需求: 手机App默认走国内网络, 只有某个目标连不出去时才临时切到VPN。
+# 判据用 conntrack 的 SYN_SENT 超时(连接发不出去), 不做 ping 探测, 省电省CPU。
+# 机制: 直连App流量在 mangle OUTPUT 打 fwmark(0x4b56); local_probe 扫 conntrack 发现
+#       带该mark的连接卡在SYN_SENT超时, 就把目标IP写成/32到 TABLE_FB(走VPN)。
+FB_MARK_CHAIN=KVT_APPFB
+FB_MARK_DEC=19286            # 0x4b56 十进制
+# ==================== 本机 App 智能回退(默认国内, 不通才走VPN) ====================
+# v7.1 需求: 手机App默认走国内网络, 只有某个目标连不出去时才临时切到VPN。
+# 判据用 conntrack 的 SYN_SENT 超时(连接发不出去), 不做 ping 探测, 省电省CPU。
+# 机制: 直连App流量在 mangle OUTPUT 打 fwmark(0x4b56); local_probe 扫 conntrack 发现
+#       带该mark的连接卡在SYN_SENT超时, 就把目标IP写成/32到 TABLE_FB(走VPN)。
+FB_MARK_CHAIN=KVT_APPFB
+app_fb_mark() {
+  [ "$MODE" = "smart" ] || return 0
+  [ -n "$VPN" ] || return 0
+  # 直连App的uid集合(仅IPv4的uidrange, 避免与v6重复计数)
+  _uids=$($IP -4 rule show 2>/dev/null | grep "lookup $APP_TABLE" | grep -o 'uidrange [0-9]*-[0-9]*' | awk '{print $2}' | cut -d- -f1 | sort -un | tr '\n' ' ')
+  [ -n "$_uids" ] || return 0
+  # 幂等判定: 链里已有的uid集合与期望集合一致 -> 不重建(避免周期性闪断)
+  _have=$(iptables -t mangle -S "$FB_MARK_CHAIN" 2>/dev/null | grep -o 'uid-owner [0-9]*' | awk '{print $2}' | sort -un | tr '\n' ' ')
+  _hop=$(iptables -t mangle -S OUTPUT 2>/dev/null | grep -c -- "-j $FB_MARK_CHAIN")
+  if [ "$_have" = "$_uids" ] && [ "$_hop" -ge 1 ]; then
+    ip rule show 2>/dev/null | grep -q "fwmark $MARK lookup $TABLE_FB" || \
+      ip rule add fwmark "$MARK" lookup "$TABLE_FB" pref "$FB_PREF" 2>/dev/null
+    ip route show table "$TABLE_FB" 2>/dev/null | grep -q '^default' || \
+      ip route replace default dev "$VPN" table "$TABLE_FB" 2>/dev/null
+    return 0
+  fi
+  iptables -t mangle -N "$FB_MARK_CHAIN" 2>/dev/null
+  iptables -t mangle -F "$FB_MARK_CHAIN" 2>/dev/null
+  for _u in $_uids; do
+    iptables -t mangle -A "$FB_MARK_CHAIN" -m owner --uid-owner "$_u" -j MARK --set-xmark "$MARK/0xffffffff" 2>/dev/null
+  done
+  i=0
+  while [ $i -lt 10 ] && iptables -t mangle -D OUTPUT -j "$FB_MARK_CHAIN" 2>/dev/null; do i=$((i+1)); done
+  iptables -t mangle -I OUTPUT 1 -j "$FB_MARK_CHAIN" 2>/dev/null
+  ip rule show 2>/dev/null | grep -q "fwmark $MARK lookup $TABLE_FB" || \
+    ip rule add fwmark "$MARK" lookup "$TABLE_FB" pref "$FB_PREF" 2>/dev/null
+  ip route replace default dev "$VPN" table "$TABLE_FB" 2>/dev/null
+}
+# ---- 路由模式: smart=智能分流(国内/App直连)  global=全局路由(全部走VPN) ----
+# v7.19 修复: 旧版 MODE=global 只存在于注释, 实际只改热点表1600(SHARE=1 才生效),
+#   本机流量完全不受影响 —— 实测摘掉表1603后所有流量仍走 table wlan0 直连, 根本没进VPN,
+#   而面板却提示"已切到全部走VPN"。现在给 global 接上真正的本机规则:
+#   pref 9900 → 表1607(default→VPN)。LAN 段用 throw 抛回, 避免把局域网也塞进隧道。
+mode_route_apply() {
+  if [ "$MODE" != "global" ]; then
+    for _gp in $($IP rule show 2>/dev/null | grep "lookup $GLOBAL_TABLE" | cut -d: -f1); do
+      $IP rule del pref "$_gp" 2>/dev/null
+    done
+    # v7.21: WiFi优先规则(9800)也要一并撤掉, 否则残留会一直把流量钉在 wlan0 表
+    $IP rule del pref 9800 2>/dev/null
+    # v7.20: 规则撤了但表里 default+throw 会残留(实测残留6条), 一并清掉
+    $IP route flush table "$GLOBAL_TABLE" 2>/dev/null
+    return 0
+  fi
+  detect_vpn > /dev/null 2>&1
+  [ -n "$VPN" ] || return 1
+
+  # v7.21 WiFi 优先级更高(用户要求): pref9800 先查 table wlan0 ——
+  #   排在 VPN 规则(9900)之前, 只要 wlan0 有网关就先走 WiFi;
+  #   WiFi 断开后 wlan0 表的 default 不可用, 自动落到 9900 的 VPN 规则。
+  #   (原先只有 9900 → VPN, 排在 Android 的 11000/15040/16000/22040 之前, VPN 抢赢了 WiFi)
+  if $IP route show table wlan0 2>/dev/null | grep -q '^default'; then
+    # 注意: 不能用 grep -E '\|' 交替(busybox grep 不支持, 会静默失败), 直接按 pref 匹配
+    $IP rule show 2>/dev/null | grep -q '^9800:' || \
+      $IP rule add from all lookup wlan0 pref 9800 2>/dev/null
+  fi
+
+  $IP route replace default dev "$VPN" table "$GLOBAL_TABLE" 2>/dev/null || return 1
+  for _gn in 127.0.0.0/8 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 100.64.0.0/10 169.254.0.0/16; do
+    $IP route show table "$GLOBAL_TABLE" 2>/dev/null | grep -q "throw $_gn" && continue
+    $IP route add throw "$_gn" table "$GLOBAL_TABLE" 2>/dev/null
+  done
+  # v7.20 修环路: 必须带 fwmark 掩码 0x0/0x10030000(与 pref13001 同款) ——
+  #   不带掩码的 `from all` 会把 tailscale 自己的传输包(WireGuard封装)也匹配进表1607,
+  #   封装包又进隧道 → 自己套自己 → 隧道死掉(实测 global 模式连续3次连接失败)。
+  #   带掩码后, tailscale 自身带标记的包不匹配本规则, 继续走后面的物理口规则。
+  $IP rule show 2>/dev/null | grep -q "lookup $GLOBAL_TABLE" || \
+    $IP rule add from all fwmark 0x0/0x10030000 lookup "$GLOBAL_TABLE" pref "$GLOBAL_PREF" 2>/dev/null
+}
+
+local_probe() {
+  [ "$MODE" = "smart" ] || return 0
+  [ -n "$VPN" ] || return 0
+  [ -r /proc/net/nf_conntrack ] || return 0
+  [ -f "$FB_CACHE" ] || : > "$FB_CACHE" 2>/dev/null
+  _now=$(date +%s 2>/dev/null)
+  if [ -s "$FB_CACHE" ]; then
+    awk -v now="$_now" '$2 + 3600 > now' "$FB_CACHE" > "$FB_CACHE.tmp" 2>/dev/null
+    while read -r _eip _ets; do
+      [ -n "$_eip" ] || continue
+      ip route del "$_eip/32" table "$TABLE_FB" 2>/dev/null
+    done < "$FB_CACHE.tmp"
+    mv -f "$FB_CACHE.tmp" "$FB_CACHE" 2>/dev/null
+  fi
+  _cnt=$(wc -l < "$FB_CACHE" 2>/dev/null); [ -n "$_cnt" ] || _cnt=0
+  [ "$_cnt" -ge "$FB_MAX" ] && return 0
+  grep 'SYN_SENT' /proc/net/nf_conntrack 2>/dev/null | while read -r _l; do
+    [ "$_cnt" -ge "$FB_MAX" ] && break
+    _tmo=$(printf '%s\n' "$_l" | awk '{print $5}')
+    case "$_tmo" in ''|*[!0-9]*) continue ;; esac
+    [ "$_tmo" -ge 100 ] && continue
+    printf '%s\n' "$_l" | grep -q ' mark=19286 ' || continue
+    _dst=$(printf '%s\n' "$_l" | awk '{for(i=1;i<=NF;i++) if($i ~ /^dst=/) d=$i} END{print d}')
+    _dst=${_dst#dst=}
+    [ -n "$_dst" ] || continue
+    is_private_ip "$_dst" && continue
+    grep -q "^$_dst " "$FB_CACHE" 2>/dev/null && continue
+    ip route replace "$_dst/32" dev "$VPN" table "$TABLE_FB" 2>/dev/null || continue
+    printf '%s %s\n' "$_dst" "$_now" >> "$FB_CACHE" 2>/dev/null
+    _cnt=$((_cnt+1))
+    vt_log "智能回退: 本机App目标 $_dst 连不通, 临时改走 $VPN"
+  done
+}
+
+# ==================== 下载加速(检测到下载 → 切到更快通道) ====================
+# v7.6 需求: 持续检测到在下载东西时, 把该下载流量切到更快的通道。
+# 省电设计(全程零 ping):
+#   ① 采样 /proc/net/dev 各物理口字节差 → 判断是否在高速下载(默认阈值 300KB/s);
+#   ② 仅在判定"正在下载"时, 短时 tcpdump 采样(1.5秒/有限包数)找出大流量目标IP;
+#   ③ 把这些目标IP写成 /32 到加速表 1609 → 指向另一个物理通道(WiFi↔流量互切);
+#   ④ 下载停止后自动撤销加速路由, 恢复原分流。
+# 加速表优先级 pref 12000: 晚于国内直连(10500)/应用直连(10050), 早于VPN(13001)
+#   → 只影响被判定为"下载中"的目标, 不干扰其它分流。
+DL_TABLE=1609
+DL_PREF=12000
+DL_THRESHOLD_KB=300        # 下载速率阈值(KB/s), 超过判定为下载中
+DL_SAMPLE_SEC=3            # 采样间隔(秒), 越大越省电
+DL_TARGET_MAX=20           # 最多同时加速的目标数
+DL_STATE=/data/adb/kvt-dl.state
+# 读某接口累计接收字节
+_dl_rxbytes() { awk -F: -v d="$1" 'NR>2 {gsub(/[ \t]/,"",$1); if($1==d){split($2,a," "); print a[1]; exit}}' /proc/net/dev 2>/dev/null; }
+# 所有有IP的物理口(候选通道)
+_dl_phys_ifaces() {
+  # 注意: ip -o link 输出的名字带 @后缀(如 rmnet_data5@rmnet_ipa0), 必须去掉
+  for _di in $(ip -o link show 2>/dev/null | cut -d: -f2 | cut -d@ -f1 | tr -d ' '); do
+    case "$_di" in
+      lo|dummy*|ifb*|tunl0|ip6tnl0|sit0|gre*|erspan*|ip_vti*|ip6_vti*|tcmd*|p2p*|wifi-aware*|netproxy|xraytun*|tailscale*|clash*|mihomo*|sing*|wg*|tun*|utun*|vpn*|zt*|warp*) continue ;;
+    esac
+    [ -n "$(ip -4 addr show dev "$_di" 2>/dev/null | grep 'inet ')" ] && printf '%s\n' "$_di"
+  done
+}
+# 当前主要下载通道(物理口, 排除VPN口: VPN口字节数不代表真实下载)
+_dl_primary() {
+  # 优先用 current_uplink(系统活跃网络), 它返回物理口
+  _dp=$(current_uplink 2>/dev/null | head -n1)
+  case "$_dp" in wlan*|rmnet*|r_rmnet*|ccmni*|eth*) printf '%s\n' "$_dp"; return 0 ;; esac
+  # 兜底: 取字节数最多的物理口(说明正在承载流量)
+  for _dp in $(_dl_phys_ifaces); do
+    printf '%s %s\n' "$(_dl_rxbytes "$_dp")" "$_dp"
+  done | sort -rn | head -n1 | awk '{print $2}'
+}
+# 当前主出口(下载走的口)
+_dl_alt_channel() {
+  _dpa=$1
+  for _dc in $(_dl_phys_ifaces); do
+    [ "$_dc" = "$_dpa" ] && continue
+    _dcgw=$(ip -4 route show table all 2>/dev/null | sed -n "s/^default via \([0-9][0-9.]*\) dev $_dc .*/\1/p" | head -n1)
+    [ -n "$_dcgw" ] || continue
+    printf '%s %s\n' "$_dc" "$_dcgw"
+    return 0
+  done
+  return 1
+}
+# 撤销加速路由(恢复原分流)
+_dl_clear() {
+  ip route flush table "$DL_TABLE" 2>/dev/null
+  echo 0 > "$DL_STATE" 2>/dev/null
+}
+# 找出正在下载的目标IP(短时抓包, 统计每目标收到的字节数)
+_dl_find_targets() {
+  # In 方向的源IP = 下载服务器; 统计每个源收到的字节数, 取流量最大的若干个
+  timeout 2 tcpdump -n -i any -c 80 -q 'tcp' 2>/dev/null | \
+    awk '$3=="In" { for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/){ src=$i; sub(/\.[0-9]+$/,"",src); break } } $3=="In" && src!="" { len=$NF; b[src]+=len; src="" } END { for(x in b) print b[x], x }' | \
+    sort -rn | head -n "$DL_TARGET_MAX" | awk '$1>20000 {print $2}'
+}
+# 下载加速主逻辑
+dl_accel() {
+  [ "${DL_ENABLE:-1}" = "1" ] || return 0
+  [ -n "$VPN" ] || return 0
+  _dl_state=$(cat "$DL_STATE" 2>/dev/null); [ -n "$_dl_state" ] || _dl_state=0
+  _dl_pri=$(_dl_primary)
+  [ -n "$_dl_pri" ] || return 0
+  # ① 采样下载速率(零ping, 只读/proc/net/dev)
+  _dl_b1=$(_dl_rxbytes "$_dl_pri")
+  sleep "$DL_SAMPLE_SEC"
+  _dl_b2=$(_dl_rxbytes "$_dl_pri")
+  case "$_dl_b1" in ''|*[!0-9]*) return 0 ;; esac
+  case "$_dl_b2" in ''|*[!0-9]*) return 0 ;; esac
+  _dl_kb=$(( (_dl_b2 - _dl_b1) / 1024 / DL_SAMPLE_SEC ))
+  # ② 未在下载 → 撤销之前的加速
+  if [ "$_dl_kb" -lt "$DL_THRESHOLD_KB" ]; then
+    if [ "$_dl_state" = "1" ]; then
+      _dl_clear
+      vt_log "下载加速: 下载已停止, 撤销加速路由"
+    fi
+    return 0
+  fi
+  # ③ 正在下载 → 找备用物理通道
+  _dl_alt=$(_dl_alt_channel "$_dl_pri")
+  [ -n "$_dl_alt" ] || return 0
+  _dl_altif=$(printf '%s\n' "$_dl_alt" | awk '{print $1}')
+  _dl_altgw=$(printf '%s\n' "$_dl_alt" | awk '{print $2}')
+  # ④ 定位大流量目标
+  _dl_targets=$(_dl_find_targets)
+  [ -n "$_dl_targets" ] || return 0
+  ip route flush table "$DL_TABLE" 2>/dev/null
+  _dl_n=0
+  for _dlt in $_dl_targets; do
+    is_private_ip "$_dlt" && continue
+    _dlt_dev=$(ip route get "$_dlt" 2>/dev/null | head -n1 | sed -n 's/.*dev \([^ ]*\).*/\1/p')
+    [ "$_dlt_dev" = "$_dl_altif" ] && continue
+    # 加速判据:
+    #   ① 目标当前走主物理口(如 wlan0) → 切到备用物理口(如 5G流量卡) 换网提速
+    #   ② 目标走VPN(tun) → 国外站点, 保留既定分流(改物理直连会被墙, 反而更慢) → 跳过
+    case "$_dlt_dev" in
+      "$_dl_pri") : ;;
+      *) continue ;;
+    esac
+    ip route replace "$_dlt/32" via "$_dl_altgw" dev "$_dl_altif" table "$DL_TABLE" 2>/dev/null && _dl_n=$((_dl_n+1))
+  done
+  if [ "$_dl_n" -gt 0 ]; then
+    ip rule show 2>/dev/null | grep -q "lookup $DL_TABLE" || \
+      ip rule add pref "$DL_PREF" lookup "$DL_TABLE" 2>/dev/null
+    echo 1 > "$DL_STATE" 2>/dev/null
+    vt_log "下载加速: 下载中(${_dl_kb}KB/s), $_dl_n 个目标切到 $_dl_altif"
+  fi
+}
 
 app_apply() {
   app_lock || return 1
@@ -2835,7 +3144,8 @@ watch_loop() {
   # 网络指纹初始化为当前值: 开机已经建过表了, 别在第一轮就误判"网络变化"重复建 9700 条
   _iu=$(current_uplink 2>/dev/null | head -n1)
   _ig=$(ip -4 route show table all 2>/dev/null | sed -n "s/^default via \([0-9][0-9.]*\) dev $_iu .*/\1/p" | head -n1)
-  NET_FP="$_iu|$_ig|${LAST_NETID:-}"
+  _nid0=$(dumpsys connectivity 2>/dev/null | sed -n 's/.*Active default network: *\([0-9]*\).*/\1/p' | head -n1)
+  NET_FP="$_iu|$_ig|$_nid0"
   TICK=0
   NP_HINT_LOG=0
   # 开机先判断所在地: 人在国外就别去建 6000 条国内路由(建了也得马上拆)
@@ -2875,9 +3185,20 @@ watch_loop() {
     # FIX(2026-11-27): 尊重 KernelSU/APatch 的模块禁用。用户在管理器里点"禁用"
     # 后会生成 $MODDIR/disable, 此时必须自拆全部规则(含 DNS/国内表)并退出,
     # 让内核 VPN 独立运行 —— 否则看门狗/守护会一直重装, 禁用形同虚设。
+    # v7.11 禁用时不再"全清"(会连DNS劫持链一起清 → 流量被丢给shellscaled的1053死代理 → 全网不通)。
+    #   只清本模块自己的路由/表/状态, 保留 DNS 劫持链让解析继续可用。
+    #   (disable 文件由 KernelSU 面板"禁用模块"自动生成, 点一下就中招, 必须防住)
     if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
-      vt_log "检测到模块被禁用/卸载, 调用安全恢复交还原生网络"
-      full_restore >/dev/null 2>&1
+      vt_log "检测到模块被禁用/卸载, 仅清理本模块路由与状态(保留DNS解析能力)"
+      cleanup_rules quiet >/dev/null 2>&1
+      clear_block quiet >/dev/null 2>&1
+      cleanup_local_cn >/dev/null 2>&1
+      dom_cleanup >/dev/null 2>&1
+      app_cleanup >/dev/null 2>&1
+      dns_dnat_flush >/dev/null 2>&1
+      dns_v6_reject_off >/dev/null 2>&1
+      echo 0 > "$STATE" 2>/dev/null
+      setprop net.dnschange "$(( $(date +%s) % 1000000 ))" 2>/dev/null
       exit 0
     fi
     # 热重载配置: 面板上关共享/改模式要能立即生效, 不用重启守护
@@ -2963,7 +3284,9 @@ watch_loop() {
   [ -n "$_nu" ] && _ng=$(ip -4 route show table all 2>/dev/null | sed -n "s/^default via \([0-9][0-9.]*\) dev $_nu .*/\1/p" | head -n1)
   # v6.4: 指纹加入netId —— WiFi A→B即使接口名(wlan0)和网关(192.168.1.1)都相同,
   # netId也会变(Active default network), 避免"同名同网关"切网被完全漏判。
-  _fp="$_nu|$_ng|${LAST_NETID:-}"
+  # netId 直接取值(不依赖 current_uplink 内部赋值: 它在 $(...) 子shell 里, 赋值传不回父shell)
+  _nid=$(dumpsys connectivity 2>/dev/null | sed -n 's/.*Active default network: *\([0-9]*\).*/\1/p' | head -n1)
+  _fp="$_nu|$_ng|$_nid"
   if [ "$_fp" != "$NET_FP" ]; then
     if [ -n "$_nu" ] && [ -n "$_ng" ]; then
       vt_log "网络变化: ${NET_FP:--} -> $_fp, 重建分流"
@@ -3005,7 +3328,7 @@ watch_loop() {
         _c6=$(ip -6 route show table "$LOCAL_CN_TABLE" 2>/dev/null | grep -c '/')
         # IPv6 表空了也要重建(蜂窝口刚起来时 v6 建失败, v4 满 v6 空→国内 IPv6 走 VPN)
         # 但运营商此刻没下发 IPv6 时重建也没用, 先确认物理口有全局 v6 地址再动
-        if [ "$_c" -ge 5500 ] && [ "$_c6" -lt 100 ] && [ $((TICK % 5)) -eq 0 ]; then
+        if [ "$_c" -ge 5500 ] && [ "$_c6" -lt 20 ] && [ $((TICK % 10)) -eq 0 ]; then
           _hasv6=0
           for _vif in $(list_ifaces); do
             case "$_vif" in rmnet*|r_rmnet*|ccmni*|wlan*)
@@ -3017,16 +3340,8 @@ watch_loop() {
             apply_local_cn >/dev/null 2>&1
           fi
         fi
-        # 网关连通性校验: 切网瞬间系统可能还没更新 dumpsys, 但旧网关已经不通了。
-        # 每 10 秒 ping 一次表里的网关, 不通就重建(切网后 10 秒内自动恢复)。
-        if [ $((TICK % 5)) -eq 0 ] && [ "$_c" -ge 5500 ]; then
-          _tgw=$(ip route show table "$LOCAL_CN_TABLE" 2>/dev/null | sed -n 's/^default via \([0-9][0-9.]*\).*/\1/p' | head -n1)
-          [ -z "$_tgw" ] && _tgw=$(ip route show table "$LOCAL_CN_TABLE" 2>/dev/null | grep -m1 '/' | sed -n 's/.*via \([0-9][0-9.]*\).*/\1/p')
-          if [ -n "$_tgw" ] && ! ping -c1 -W1 "$_tgw" >/dev/null 2>&1; then
-            vt_log "国内直连网关 $_tgw 不通, 触发重建"
-            apply_local_cn >/dev/null 2>&1
-          fi
-        fi
+        # v7.3: 网关可达性探测已移除 —— VPN环境下 ip route get 网关会命中隧道口导致误判,
+        # 且切网(网关变化)已由 netId 指纹 + 表条数校验完整覆盖, 无需重复探测(省电)。
         if [ "$_c" -lt 5500 ]; then
           [ $((TICK % 15)) -eq 0 ] && vt_log "本机国内直连: 表只有 $_c 条路由, 自动重建"
           apply_local_cn >/dev/null 2>&1
@@ -3064,11 +3379,27 @@ watch_loop() {
       # 不 ping: 面板保存时已解析; 守护只从缓存重建
       : # sim自动重建已禁用(v3.9)
       vt_log "流量定向模拟: 配置/开关更新, 从缓存重建路由"
+
     fi
+
+    # v7.19 路由模式: global=所有本机流量走VPN; smart=撤掉, 交还局部直连
+    mode_route_apply
 
     # ---- 应用直连(按 UID) ----
     # 规则本身换网不失效(uid 不看网口), 但表 1605 的默认网关要看网卡, 换网必须重建;
     # 配置变了立即重建, 否则每 5 分钟复查一次(防 uid 变/应用重装)
+    # v7.15 切网后强制重建应用直连表: 蜂窝IP/网关会变(如 10.84.99.126 -> 10.148.53.63),
+    #   而 netd 切网时会清空策略表 → 表1605变空 → uidrange规则查空表 → 流量落到下一条规则
+    #   → 被 Tailscale 表52 接管 → 走VPN → 直连App(如AI模型请求)全部断线。
+    #   症状: "开VPN就断, 关VPN就好"。根因就是这里。判据: 表内default网关≠当前物理网关。
+    _acur=$(app_iface_auto 2>/dev/null)
+    _agw_now=""
+    [ -n "$_acur" ] && _agw_now=$(dom_gw_for "$_acur" 2>/dev/null)
+    _agw_tab=$($IP -4 route show table "$APP_TABLE" 2>/dev/null | sed -n 's/^default via \([0-9][0-9.]*\).*/\1/p' | head -n1)
+    if [ -n "$_agw_now" ] && [ "$_agw_tab" != "$_agw_now" ]; then
+      app_apply
+      [ "$APP_N" -gt 0 ] && vt_log "应用直连: 网关已变($_agw_tab -> $_agw_now), 已重建直连表"
+    fi
     _am=$(stat -c %Y "$APP_CONF" 2>/dev/null)
     if [ -n "$_am" ] && [ "$_am" != "${APP_MTIME:-}" ]; then
       APP_MTIME="$_am"
@@ -3100,7 +3431,7 @@ watch_loop() {
         if [ "${_rule_ok:-0}" -eq 0 ] || [ "${_lc4:-0}" -lt 5500 ]; then
           [ $((TICK % 3)) -eq 0 ] && vt_log "本机直连自愈: v4=${_lc4:-0} v6=${_lc6:-0} rule=${_rule_ok:-0}, 重建"
           apply_local_cn >/dev/null 2>&1
-        elif [ "${_lc6:-0}" -lt 100 ] && [ $((TICK % 5)) -eq 0 ]; then
+        elif [ "${_lc6:-0}" -lt 20 ] && [ $((TICK % 10)) -eq 0 ]; then
           _anyv6=0
           for _vif in $(list_ifaces); do
             case "$_vif" in rmnet*|r_rmnet*|ccmni*|wlan*)
@@ -3113,6 +3444,11 @@ watch_loop() {
       # fail-open 优先, 降级时跳过 dns_guard(否则 IPv6 REJECT 会装回来卡住域名)
       [ "${FO_ENABLE:-1}" = "1" ] && dns_failopen_guard
       [ "$(cat "$FO_STATUS" 2>/dev/null)" = "1" ] || { [ "$DNS_FIX" = "1" ] && dns_guard; }
+      # ---- 本机App智能回退 / 下载加速 (v7.1/v7.6) ----
+      # 必须放在"关热点"分支的 continue 之前, 否则不共享热点时永远走不到这里
+      [ "$MODE" = "smart" ] && [ $((TICK % 5)) -eq 0 ] && local_probe
+      [ "$MODE" = "smart" ] && [ $((TICK % 10)) -eq 0 ] && dl_accel
+      [ "$MODE" = "smart" ] && [ $((TICK % 15)) -eq 0 ] && app_fb_mark
       # v5.2: 关热点分支有自己的 continue, 单独接入污染巡检(内部自判 FO/隧道)
       dns_pollution_guard
       write_stat_cache
