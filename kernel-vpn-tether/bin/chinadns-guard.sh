@@ -47,6 +47,19 @@ cleanup_rules() {
 
 # 装DNS分流规则(幂等)
 install_rules() {
+  # v7.23 修 IPv6 绕过(优先于下面的幂等早退, 每次都要查):
+  #   IPv4 的 REDIRECT→5353 拦不住 IPv6 查询, 而 netd 给 wlan0 下发的 DNS 是纯 IPv6
+  #   (fe80::a:1), ip6tables 里 `udp53 → shellscaled_dns` 又是个空链(直通),
+  #   于是 IPv6 查询直达路由器、完全绕过 chinadns 的国内外分流(实测累计698个包)。
+  #   修法: 谁劫持 IPv4 的 53, 谁就同时挡掉 IPv6 的 53, 逼解析器走 IPv4 → 进 REDIRECT。
+  #   原先这个 REJECT 只在 dns_guard 里装, 而 dns_guard 要求 fo_tunnel_ok 且
+  #   FO=1 时被主循环直接跳过 → 内核VPN关闭时永远装不上(潜伏缺陷)。
+  _v6rej=$(ip6tables -S OUTPUT 2>/dev/null | grep -c -- '--dport 53 -j REJECT')
+  if [ "${_v6rej:-0}" -eq 0 ]; then
+    ip6tables -I OUTPUT 1 -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null
+    log "DNS分流: 补装 IPv6 DNS REJECT(防解析器绕过 chinadns)"
+  fi
+
   # v6.3: 幂等检查 —— 规则齐全且顺序正确时什么都不做, 避免每轮删建产生空窗。
   # 只有检测到规则缺失/重复时才原子重建。kvt.sh 已在 chinadns 运行时避让,
   # 这里不会再有其它守护竞争 nat 链首。
@@ -82,11 +95,14 @@ install_rules() {
 start_chinadns() {
   [ -x "$BIN" ] && [ -s "$LIST" ] || return 1
   # v6.5: trust组双上游并发(采纳最快返回):
-  #   ① 127.0.0.1#1053 -- Tailscale MagicDNS(本地,最快,隧道DoH)
-  #   ② tls://8.8.8.8 -- DoT兜底: nekobox等普通VPN场景,1053无上游时经VPN隧道解析干净
-  # 内核VPN(Tailscale)和普通VPN(nekobox)国外域名都能正确解析, 保护账号。
+  #   ① tls://1.1.1.1 -- DoT兜底(实测可用, 返回 142.251.x 干净YouTube IP)
+  # v7.17 两个修正:
+  #   a) tls://8.8.8.8 → tls://1.1.1.1: 实测 8.8.8.8:853 被墙(nc超时), 1.1.1.1:853 可达。
+  #   b) 移除 -t '127.0.0.1#1053': shellscaled-web 的 1053 对国外域名返回 SERVFAIL,
+  #      且 chinadns 采纳其快速错误后不再等待 DoT → 国外域名全部 unknown host,
+  #      面板DNS红色, 且"先直连再切换VPN"根本无从触发。实测去掉后 RCODE=0 拿到干净IP。
   setsid "$BIN" -b 127.0.0.1 -l "$LISTEN" -m "$LIST" \
-    -c "udp://$CHINA_DNS" -t '127.0.0.1#1053' -t 'tls://8.8.8.8' -d gfw \
+    -c "udp://$CHINA_DNS" -t 'tls://1.1.1.1' -d gfw \
     --timeout-sec 4 --cache 4096 -N </dev/null >/dev/null 2>&1 &
   return 0
 }
@@ -98,20 +114,64 @@ log "DNS分流守护启动: chinadns-ng 监听$LISTEN, 国内DNS=$CHINA_DNS"
 _NEED_CLEAN=0
 while :; do
   sleep 2
-  # 模块禁用/卸载 -> 全清退出(含杀掉二进制, 否则REDIRECT撤了但5353仍监听/被别的规则指到)
-  [ -f "$M/disable" ] || [ -f "$M/remove" ] && { cleanup_rules; for _p in $(pidof chinadns-ng 2>/dev/null); do kill -9 "$_p" 2>/dev/null; done; log "DNS分流: 模块已禁用, 清理规则+退出"; exit 0; }
+  # v7.16 修复 TOCTOU 竞态: mkdir 成功 → echo $$ > pid 之间存在窗口, 同一时刻被拉起的
+  #   两个实例会都读到空 pid、都判定"持有者已死"而各自抢锁 → 双实例并存(实测 14302/25703)。
+  #   这里每轮复查锁归属: 锁已指向别的存活实例, 说明本实例是重复的, 立即退出。
+  if [ -d "$LOCK" ]; then
+    _me=$(cat "$LOCK/pid" 2>/dev/null)
+    if [ -n "$_me" ] && [ "$_me" != "$$" ] && [ -d "/proc/$_me" ] && \
+       tr '\0' ' ' < "/proc/$_me/cmdline" 2>/dev/null | grep -q 'chinadns-guard.sh'; then
+      log "DNS分流: 检测到重复实例(锁属主=$_me), 本实例($$)退出"
+      exit 0
+    fi
+  fi
+  # v7.14 模块被禁用时【不清DNS】: 之前会 cleanup_rules + 杀 chinadns-ng + 退出,
+  #   结果全机53只剩 shellscaled 的 1053 劫持; 而 1053 在隧道不通时是死代理 →
+  #   所有域名解析 SERVFAIL = 全网断网(用户反复遇到"关了就没网、重启也没用")。
+  #   现在: 保留 5353 分流(它有独立双上游, 不依赖1053), 只停掉分流路由即可。
+  #   DNS 解析能力 > "模块禁用"的洁癖, 断网代价远大于此。
+  if [ -f "$M/disable" ] || [ -f "$M/remove" ]; then
+    # v7.16 节流: 只在首次进入禁用态记一次日志。原来每2秒打一条, 实测 5991 行日志里
+    #   4699 行是它, 把 256KB 环形缓冲刷爆 → 断线现场证据全被冲掉。
+    if [ "${_DIS_LOGGED:-0}" != "1" ]; then
+      log "DNS分流: 模块已禁用, 保留5353域名分流能力(仅停分流路由)"
+      _DIS_LOGGED=1
+    fi
+    if ! pidof chinadns-ng >/dev/null 2>&1; then
+      start_chinadns
+      sleep 1
+    fi
+    pidof chinadns-ng >/dev/null 2>&1 && install_rules
+    # 不退出: 继续守护 DNS 分流, 只把 FO 状态清掉让主守护不再抢规则
+    echo 0 > "$FO" 2>/dev/null
+    continue
+  fi
+  _DIS_LOGGED=0   # 已离开禁用态 → 下次再被禁用时重新记一次日志
 
   _fo=$(cat "$FO" 2>/dev/null)
   if [ "$_fo" = "1" ]; then
-    # 无VPN降级态: 不接管DNS. 若上一轮装过规则则撤掉
-    if [ "$_NEED_CLEAN" = "1" ]; then
+    # v7.9 降级态不再完全交还系统DNS:
+    #   实测本机SIM的运营商DNS(222.172.200.68/61.166.150.123)完全不能解析任何域名,
+    #   FO=1时把53交还系统 → 全部解析失败 → 表现为"关了VPN/关了WiFi还是不通"。
+    #   chinadns-ng 自带双上游(119.29.29.29 国内 + tls://8.8.8.8 DoT兜底), 不依赖1053也能工作
+    #   → 降级态继续保持它接管: 国内域名走国内DNS(准确), 国外域名走DoT。
+    #   仅当 chinadns-ng 本身死了才交还系统DNS。
+    if ! pidof chinadns-ng >/dev/null 2>&1; then
+      start_chinadns
+      sleep 1
+    fi
+    if pidof chinadns-ng >/dev/null 2>&1; then
+      # v7.9: 降级态也要装 5353 链 —— chinadns 有独立双上游(119.29.29.29 + DoT),
+      #       不依赖 1053; 而本机运营商DNS实测不可解析, 交还系统 = 全网解析失败。
+      install_rules
+      _NEED_CLEAN=0
+    else
       cleanup_rules
       _NEED_CLEAN=0
-      log "DNS分流: FO=1无VPN, 已撤分流规则交还系统DNS"
+      log "DNS分流: FO=1且chinadns起不来, 交还系统DNS"
     fi
     continue
   fi
-
   # 有VPN(FO=0): 确保 chinadns-ng 活着
   if ! pidof chinadns-ng >/dev/null 2>&1; then
     cleanup_rules          # 进程没了先撤规则, 避免REDIRECT到死端口断网
