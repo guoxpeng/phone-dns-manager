@@ -754,42 +754,6 @@ apply_dns_hosts() {
   fi
 }
 
-# ===== v7.0 安全底线: 彻底恢复原生上网 =====
-# 用户硬要求: 一旦模块坏了/被禁用, 关掉它后流量与DNS必须走手机原来的上网方式,
-# 不留任何劫持/路由/孤儿进程。所有"退出"路径都调用这里。
-full_restore() {
-  vt_log "安全恢复: 清理本模块全部DNS劫持/路由/进程, 交还原生网络"
-  # 1) 先杀DNS分流二进制(chinadns-ng)——它监听5353且REDIRECT指向它, 不杀会黑洞
-  for _p in $(pidof chinadns-ng 2>/dev/null); do kill -9 "$_p" 2>/dev/null; done
-  # 2) 撤 chinadns 的 5353 REDIRECT + mark 分流规则(精确匹配本模块)
-  iptables -t nat -S OUTPUT 2>/dev/null | grep 'REDIRECT.*5353' | while read -r _lr; do iptables -t nat -D ${_lr#-A } 2>/dev/null; done
-  iptables -t nat -S OUTPUT 2>/dev/null | grep '0x10000000' | grep RETURN | while read -r _lr; do iptables -t nat -D ${_lr#-A } 2>/dev/null; done
-  iptables -t mangle -S OUTPUT 2>/dev/null | grep '0x10000000' | while read -r _lr; do iptables -t mangle -D ${_lr#-A } 2>/dev/null; done
-  # 3) 撤本模块所有 DNS 链 + DNAT + IPv6 REJECT
-  dns_dnat_flush >/dev/null 2>&1
-  dns_v6_reject_off >/dev/null 2>&1
-  dns_chains_cleanup >/dev/null 2>&1
-  # 4) 撤分流路由/规则/状态
-  cleanup_rules quiet >/dev/null 2>&1
-  clear_block quiet >/dev/null 2>&1
-  cleanup_local_cn >/dev/null 2>&1
-  dom_cleanup >/dev/null 2>&1
-  app_cleanup >/dev/null 2>&1
-  sim_cleanup >/dev/null 2>&1
-  # 5) 撤本机强制原生表(1606)与应用直连(1605)/定向(1608)/域名(1604)
-  for _tb in 1604 1605 1606 1608; do
-    for _p in $(ip rule show 2>/dev/null | grep "lookup $_tb" | cut -d: -f1); do ip rule del pref "$_p" 2>/dev/null; done
-    for _p in $(ip -6 rule show 2>/dev/null | grep "lookup $_tb" | cut -d: -f1); do ip -6 rule del pref "$_p" 2>/dev/null; done
-    ip route flush table "$_tb" 2>/dev/null
-    ip -6 route flush table "$_tb" 2>/dev/null
-  done
-  # 6) 恢复系统DNS默认(不残留 off/opportunistic 的人为改写)
-  dns_restore
-  setprop net.dnschange "$(( $(date +%s) % 1000000 ))" 2>/dev/null
-  echo 0 > "$STATE" 2>/dev/null
-  echo 0 > /data/adb/kvt.failopen 2>/dev/null
-}
-
 dns_restore() {
   # 删掉所有候选上游的 dnat 规则(主上游/备用上游都清, 否则卸载后仍有一条残留)
   dns_dnat_flush
@@ -1572,19 +1536,6 @@ fo_exit() {
   vt_log "fail-open: 隧道已恢复, 清缓存+重新接管 DNS 分流"
 }
 
-# 统一清理本模块所有 DNSiptables 链(禁用/卸载/必要时调用)
-dns_chains_cleanup() {
-  # v5.9: 直连DNS例外一并清理(禁用/卸载不留残留)
-  appdns_cleanup
-  for _ch in KVT_FO KVT_BOOT; do
-    i=0
-    while [ $i -lt 5 ] && iptables -t nat -D OUTPUT -j "$_ch" 2>/dev/null; do i=$((i+1)); done
-    iptables -t nat -F "$_ch" 2>/dev/null
-    iptables -t nat -X "$_ch" 2>/dev/null
-  done
-  echo 0 > /data/adb/kvt.failopen 2>/dev/null
-}
-
 dns_failopen_guard() {
   [ "${FO_ENABLE:-1}" = "1" ] || return 0
   if fo_tunnel_ok; then
@@ -1634,30 +1585,6 @@ dom_rebuild_cache() {
 
 # DOM_CIDR_CACHE 变量定义(原本在 dom_apply 内, 这里提升为全局供重建用)
 DOM_CIDR_CACHE=/data/adb/kvt-domcidr.cache
-
-# 流量定向模拟: 从缓存重建(切网时用, 不 ping)。SIM_CACHE 格式 CIDR|时间戳
-sim_rebuild_cache() {
-  # v7.0 保底直连: 保留定向模拟, 按 24h 过期过滤(与 sim_apply 一致)
-  sim_enabled || return 0
-  _now=$(date +%s)
-  _sif=""; _sgw=""
-  for _si in $(list_ifaces); do
-    case "$_si" in rmnet*|r_rmnet*|ccmni*)
-      _g=$(dom_gw_for "$_si"); [ -n "$_g" ] && [ -z "$_sif" ] && { _sif="$_si"; _sgw="$_g"; } ;;
-    esac
-  done
-  [ -z "$_sif" ] && return 1
-  ip route flush table "$SIM_TABLE" 2>/dev/null
-  [ -s "$SIM_CACHE" ] && awk -v now="$_now" -F'|' 'NF>=2 && ($2+86400)>now {print $1}' "$SIM_CACHE" 2>/dev/null | sort -u | \
-    while read -r _cc; do
-      [ -n "$_cc" ] || continue
-      ip route replace "$_cc" via "$_sgw" dev "$_sif" table "$SIM_TABLE" 2>/dev/null
-    done
-  _n=$(ip route show table "$SIM_TABLE" 2>/dev/null | grep -c '/')
-  [ "$_n" -gt 0 ] && ip rule show 2>/dev/null | grep -q "lookup $SIM_TABLE" || \
-    ip rule add from all lookup "$SIM_TABLE" pref "$SIM_PREF" 2>/dev/null
-  return 0
-}
 
 # ---- v3.6 DNS 统一调度器 ----
 # 目标: DNS 作为统一调度, 无论 WiFi/蜂窝/VPN 怎么切换, 都保证:
@@ -2109,53 +2036,15 @@ nat_dns_jump_pos() {
   done
   printf '%s' "$_np"
 }
-# 直连DNS例外的插入位置: 只避让保命链(例外必须排在 shellscaled_dns 之前)
-nat_appdns_pos() {
-  _ap=1
-  while :; do
-    _al=$(iptables -t nat -S OUTPUT 2>/dev/null | sed -n "$((_ap+1))p")
-    case "$_al" in
-      *"-j KVT_BOOT"*|*"-j KVT_FO"*) _ap=$((_ap+1)) ;;
-      *) break ;;
-    esac
-  done
-  printf '%s' "$_ap"
-}
-
-# v7.9 KVT_FO 插入位置: 必须在 chinadns 的 5353 REDIRECT 之后。
-#   否则 KVT_FO 的 ACCEPT 先命中 → 53 全部放行到系统DNS; 而本机运营商DNS实测不可解析,
-#   同时会绕过 chinadns 的域名分流(国内域名拿不到准确国内IP) → 分流失效/断网。
-nat_fo_pos() {
-  _fp=1
-  while :; do
-    _fl=$(iptables -t nat -S OUTPUT 2>/dev/null | sed -n "$((_fp+1))p")
-    case "$_fl" in
-      *"-j KVT_BOOT"*|*"-j KVT_FO"*|*"--to-ports 5353"*) _fp=$((_fp+1)) ;;
-      *) break ;;
-    esac
-  done
-  printf '%s' "$_fp"
-}
 # 给单个UID装直连DNS例外: ①nat DNAT到国内DNS ②mangle打mark绕过shellscaled二次劫持
 # v6.0关键修复: 旧版只有DNAT没有mark, DNAT后的包仍被shellscaled_dns REDIRECT到1053→海外IP,
 # 直连App实际没拿到国内DNS。补上mark后包绕过劫持直达国内DNS, 实测qq/taobao/baidu全部国内IP。
 appdns_add() {
-  # v6.2: 已由 chinadns-ng 全局域名分流取代(KVT接管全机53), 按UID的DNAT+mark是
-  # 冗余且有害的(mark值0x10000000与guard判重撞车→mangle规则重复累积, owner匹配不到
-  # netd代发的DNS→实际不生效)。这里改为no-op, 保留函数体仅为兼容调用点; 旧规则由
-  # appdns_cleanup 清理。国内/国外域名分流完全由 chinadns-ng 按 chnlist 判定。
+  # v6.2: 已由 chinadns-ng 全局域名分流取代(KVT接管全机53), 按UID的DNAT+mark
+  # 冗余且有害(mark 0x10000000 与 guard 判重撞车、owner 匹配不到 netd 代发的DNS)。
+  # 保留空函数仅为兼容调用点; 旧规则由 appdns_cleanup 清理。
+  # 2026-12-12 清理: 移除 return 0 之后永不执行的旧实现。
   return 0
-  _auid="$1"
-  for _apto in udp tcp; do
-    _apos=$(nat_appdns_pos)
-    iptables -t nat -I OUTPUT "$_apos" -m owner --uid-owner "$_auid" -p "$_apto" --dport 53 \
-      -j DNAT --to-destination "$APP_DNS:53" 2>/dev/null
-    # mangle: 该UID发往国内DNS的查询打mark, 使shellscaled_dns的RETURN规则放行(不二次劫持)
-    iptables -t mangle -C OUTPUT -m owner --uid-owner "$_auid" -d "$APP_DNS" -p "$_apto" --dport 53 \
-      -j MARK --set-mark "$APP_DNS_MARK" 2>/dev/null || \
-    iptables -t mangle -I OUTPUT 1 -m owner --uid-owner "$_auid" -d "$APP_DNS" -p "$_apto" --dport 53 \
-      -j MARK --set-mark "$APP_DNS_MARK" 2>/dev/null
-  done
 }
 # 删除本模块安装的直连DNS例外(nat DNAT + mangle mark, 只删我们自己的)
 appdns_cleanup() {

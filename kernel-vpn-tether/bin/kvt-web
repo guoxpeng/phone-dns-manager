@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # kvt-web -- KernelSU/Magisk WebUI 的固定命令后端(只暴露白名单操作)
-# 输出统一为单行 JSON, 供 webroot/app.js 解析。
+# 输出统一为单行 JSON, 供 webroot/app2.js 解析。
 
 KVT=/data/adb/modules/kernel-vpn-tether/bin/kvt.sh
 # v3.0: 强制 iproute2 —— BusyBox ip 不支持 "table <编号>" / "uidrange",

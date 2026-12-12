@@ -1,4 +1,4 @@
-# 手机DNS管理（Phone DNS Manager）v7.37
+# 手机DNS管理（Phone DNS Manager）v7.38
 
 KernelSU 模块。让手机在国内/出国、WiFi/流量、三内核 VPN 之间切换时，DNS 与分流自动跟随、不中断、不被污染。
 
@@ -52,6 +52,7 @@ kernel-vpn-tether/
 策略路由表：`1602` 回退 / `1603` 国内直连 / `1604` 域名定向 / `1605` 按 App 直连 / `1606` 原生网络 / `52` 隧道。
 
 ## 版本历史
+- **v7.38（代码清理）**：移除 5 个从未被调用的死函数（full_restore / nat_fo_pos / sim_rebuild_cache / dns_chains_cleanup / nat_appdns_pos）、appdns_add 中 return 0 之后永不执行的旧实现、已从启动链移除的 integrity-guard 守护（Play Integrity 属 PIF/TEESimulator 职责，历史上有临时文件风险）；清理 15 个历史备份与旧版前端文件；修正指向已弃用前端的注释及卸载脚本中清理已消失守护的兼容段。模块目录由 37 个文件精简到 24 个，功能与分流逻辑不变。
 - **v7.37**：三内核优先级改为 Tailscale 优先；关 VPN（off 模式）时出口改为 **WiFi 优先 + 轻量联网校验**（结果缓存 10 秒）；auto 模式下**隧道持续不可用自动切原生网络**（VPN 挂了本机仍能上网）；智能回退缓存 TTL 由 3600 秒降到 600 秒，僵尸回退项自动清理；**域名定向锁残留自愈**（锁目录 mtime 超 180 秒判为残留并强拆，修复"残留锁导致域名定向永不重建"）；修复 `dns-lifeline.sh` 中 16 处 `2>\/dev\/null` 转义损坏与 `continue` 后不可达代码；新增 `kvt-guard.sh` 守门脚本。
 - v7.36：USB 共享开关拉起系统设置页 + 如实显示共享口状态。
 - v7.35：域名定向周期刷新，保加速有效。

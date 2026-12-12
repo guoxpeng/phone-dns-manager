@@ -11,12 +11,6 @@ done
 sleep 1
 
 sh "$MODDIR/bin/kvt.sh" off 2>/dev/null
-# v7.1 减法: integrity-guard 已不再由 service.sh 启动(PIF/TEESimulator 的职责)。
-# 老版本可能留下它的守护, 卸载时顺手清掉。
-for p in $(for x in /proc/[0-9]*; do c=$(tr '\0' ' ' < $x/cmdline 2>/dev/null); case "$c" in *integrity-guard.sh*) echo "${x##*/}";; esac; done 2>/dev/null); do
-  kill -9 "$p" 2>/dev/null
-done
-
 # v4.8: 用 kvt.sh 的清理函数彻底清 1603/1605/1608/1606(disable分支同一套)
 sh "$MODDIR/bin/kvt.sh" localcn off 2>/dev/null
 sh "$MODDIR/bin/kvt.sh" appclean 2>/dev/null

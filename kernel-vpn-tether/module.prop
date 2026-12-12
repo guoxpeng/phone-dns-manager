@@ -1,7 +1,7 @@
 id=kernel-vpn-tether
 name=手机DNS管理
-version=v7.37
-versionCode=70
+version=v7.38
+versionCode=71
 author=阿修
-description=手机DNS管理 v7.37 — 三内核(V2Ray/NetProxy/Tailscale)自适应 + DNS防污染 + 国内直连 + 蜂窝保底直连 + 出国本地上网/Tailscale回家。国内网站走国内网络，国外走VPN，FB/X/VPS IP不污染。断网自动修复，关闭模块完全还原生上网。v7.27修开VPN后国内App被强制塞进隧道; v7.29修拔插USB数据线触发全量拆链; v7.30新增USB网络共享开关; v7.31修开WiFi后VPN自动切换触发全量拆链; v7.33修白名单App回退机制改用uidrange策略路由; v7.34补IPv6回退+排除国内IP误回退; v7.35域名定向周期刷新保加速有效; v7.36USB共享开关拉起系统设置页+如实显示共享口状态; v7.37三内核优先级Tailscale优先+关VPN时WiFi优先(带轻量联网校验)+隧道持续不可用时自动切原生网络+回退项TTL 1小时改10分钟+域名定向锁残留自愈+修复dns-lifeline 16处转义损坏。
+description=手机DNS管理 v7.38 — 三内核(V2Ray/NetProxy/Tailscale)自适应 + DNS防污染 + 国内直连 + 蜂窝保底直连 + 出国本地上网/Tailscale回家。国内网站走国内网络，国外走VPN，FB/X/VPS IP不污染。断网自动修复，关闭模块完全还原生上网。v7.27修开VPN后国内App被强制塞进隧道; v7.29修拔插USB数据线触发全量拆链; v7.30新增USB网络共享开关; v7.31修开WiFi后VPN自动切换触发全量拆链; v7.33修白名单App回退机制改用uidrange策略路由; v7.34补IPv6回退+排除国内IP误回退; v7.35域名定向周期刷新保加速有效; v7.36USB共享开关拉起系统设置页+如实显示共享口状态; v7.37三内核优先级Tailscale优先+关VPN时WiFi优先(带轻量联网校验)+隧道持续不可用时自动切原生网络+回退项TTL 1小时改10分钟+域名定向锁残留自愈+修复dns-lifeline 16处转义损坏。；v7.38 代码清理：移除 5 个从未调用的死函数、appdns_add 的 return 后旧实现、integrity-guard 死文件及 15 个历史备份文件，模块目录由 37 精简到 24
 webuiIcon=webroot/icon.svg
