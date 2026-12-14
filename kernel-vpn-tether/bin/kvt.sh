@@ -88,13 +88,11 @@ REGION_AUTO=1             # 1=按 SIM 国家码自动适配: 检测到在国外�
                           #   让全部流量走 VPN(当地运营商访问国内 IP 常常绕远/不通,
                           #   而且国外网络下国内 IP 表毫无意义)。回国会自动恢复。
 DNS_FIX=1                 # 1=启用 DoH+hosts 防污染(国外域名拿真实IP,绕开被污染的DNS)
-DNS_GUARD=1               # 1=守护盯着私人DNS配置, 被别的模块改回就重新设定
 DNS_STRICT=1              # 1=启用私人DNS(DoT); 0=只用hosts兜底, 不动系统设置
 HOSTS_MOUNTED=0           # 运行时状态: hosts是否已挂载
 DNS_BAD_TICKS=0           # 运行时: 连续解析失败计数(用于自动回滚)
 V6_UPLINK=""              # 国内IPv6走哪个物理口; 留空=自动选有真实IPv6的蜂窝口(不走VPS,保持IP干净)
                           # 用户场景: 家里软路由无IPv6, 手机蜂窝有240e:地址 → 国内v6走蜂窝, 国外走VPS IPv4
-FB_TIMEOUT=5              # SYN 卡住多少秒判定为"国内连不上"
 FB_MAX=200                # 动态回退 IP 上限
 NP_WANT=1                 # 面板 NetProxy 开关的意图(1=用户要它跑着)。只用来决定"一键修复"要不要拉起它
                           # 注意: 不在守护里强制停止 NetProxy —— 它自己的 service.sh 会开机自启,
@@ -168,7 +166,7 @@ ap_iface() {
   dumpsys wifi 2>/dev/null | sed -n 's/.*mApInterfaceName: *\([A-Za-z0-9_.-]*\).*/\1/p' | head -n1
 }
 
-current_uplink() {
+_current_uplink_raw() {
   # 2026-12-11 用户要求"有WiFi走WiFi": WiFi有IP且真能上网 → 优先WiFi(10秒缓存,避免每秒ping耗电)
   _wp_now=$(date +%s 2>/dev/null)
   _wp_c=$(cat /data/adb/kvt-wifi-pref.cache 2>/dev/null)
@@ -243,6 +241,18 @@ current_uplink() {
   for d in $_devs; do if _phys_ok "$d" && has_ipv4 "$d"; then case "$d" in wlan*) ;; *) printf '%s\n' "$d"; return 0 ;; esac; fi; done
   for d in $_devs; do if _phys_ok "$d" && has_ipv4 "$d"; then printf '%s\n' "$d"; return 0; fi; done
   return 1
+}
+
+# v7.40: 一轮只采一次样。所有 $(current_uplink) 调用共享同一结果。
+#   原来每轮调 3~5 次, 每次都跑 2 次 dumpsys + 1~2 次 table all(50~120 ms)。
+UPLINK_CACHE=""
+current_uplink() {
+  [ -n "${UPLINK_CACHE:-}" ] && { printf '%s\n' "$UPLINK_CACHE"; return 0; }
+  _current_uplink_raw
+}
+refill_uplink() {
+  UPLINK_CACHE=$(_current_uplink_raw 2>/dev/null)
+  return 0
 }
 
 default_route_devs() {
@@ -600,14 +610,11 @@ apply_local_cn() {
       V6U="$U"
     fi
   fi
-  if [ -z "$V6U" ]; then
-    for dev in $(list_ifaces); do
-      case "$dev" in rmnet*|r_rmnet*|ccmni*|wlan*) : ;; *) continue ;; esac
-      ip -6 -o addr show dev "$dev" scope global 2>/dev/null | grep 'inet6 ' | grep -qEv 'inet6 f[cd]|inet6 fe80' || continue
-      ip -6 route show table all 2>/dev/null | grep -q "default .* dev $dev " || continue
-      V6U="$dev"; break
-    done
-  fi
+  # v7.40.7: 不再“退而求其次”选别的接口。
+  #   实测(两个 WiFi): wlan0 没 v6 地址, 旧逻辑就去选蜂窝 rmnet_data1,
+  #   写了 3493 条 v6 路由→ 包发到蜂窝但出不去 → 应用先试 IPv6 就卡 5 秒
+  #   (curl 默认 https://www.baidu.com = 000/5.0s, 加 -4 立即 200)。
+  #   v6 只跟随当前活跃出口(U), 出口没 v6 就不建 v6 分流。
   _gw6=""
   [ -n "$V6U" ] && _gw6=$(ip -6 route show table all 2>/dev/null | sed -n "s/^default via \([^ %]*\).* dev $V6U .*/\1/p" | head -n1)
 
@@ -664,12 +671,20 @@ apply_local_cn() {
     # 先试一条: 接口此刻不可用就别白跑 3447 次
     _probe=$(grep -v '^#' "$CNLIST6" 2>/dev/null | grep . | head -n1)
     _v6ok=0
-    if [ -n "$_probe" ]; then
-      if [ -n "$_gw6" ]; then
-        # v6.4: replace而非add —— 切网后探测路由已存在(指向旧网关), add会失败导致整个v6表跳过重建
-        ip -6 route replace "$_probe" via "$_gw6" dev "$V6U" table "$LOCAL_CN_TABLE" 2>/dev/null && _v6ok=1
+    # v7.40.7 根因修复: 没有 v6 默认网关 = IPv6 根本出不去。
+    #   旧版此时会退化成 "route replace CIDR dev rmnet_data1"(scope link)，写出 3493 条死路由。
+    #   实测(两个 WiFi 都中招): 系统没有任何 v6 默认路由，应用先试 IPv6 就卡 5 秒
+    #   (curl 默认 https://www.baidu.com = 000/5.0s，加 -4 立即 200)。
+    #   现在: 没网关就清空 v6 表并跳过 → v6 立即 Network unreachable → 应用秒回 IPv4。
+    if [ -z "$_gw6" ]; then
+      _n6old=$(ip -6 route show table "$LOCAL_CN_TABLE" 2>/dev/null | grep -c '/')
+      if [ "${_n6old:-0}" -gt 0 ]; then
+        ip -6 route flush table "$LOCAL_CN_TABLE" 2>/dev/null
+        vt_log "国内IPv6: 没有 v6 默认网关, 已清空 v6 表($_n6old 条死路由, 避免应用卡 5 秒)"
       fi
-      [ "$_v6ok" = "1" ] || ip -6 route replace "$_probe" dev "$V6U" table "$LOCAL_CN_TABLE" 2>/dev/null && _v6ok=1
+    elif [ -n "$_probe" ]; then
+      # v6.4: replace而非add —— 切网后探测路由已存在(指向旧网关), add会失败导致整个v6表跳过重建
+      ip -6 route replace "$_probe" via "$_gw6" dev "$V6U" table "$LOCAL_CN_TABLE" 2>/dev/null && _v6ok=1
     fi
     if [ "$_v6ok" = "1" ]; then
       _b6=/data/adb/kvt-cn6.batch
@@ -683,12 +698,17 @@ apply_local_cn() {
       ip -6 -force -batch "$_b6" 2>/dev/null
       rm -f "$_b6" 2>/dev/null
       n6=$(ip -6 route show table "$LOCAL_CN_TABLE" 2>/dev/null | grep -c '/')
-      vt_log "国内IPv6出口=$V6U (蜂窝物理网,不走VPS) 共 $n6 条"
+      vt_log "国内IPv6出口=$V6U 网关=$_gw6 共 $n6 条"
     else
-      vt_log "国内IPv6: $V6U 当前不可用, 跳过(不影响IPv4分流)"
+      [ -n "$_gw6" ] && vt_log "国内IPv6: $V6U 当前不可用, 跳过(不影响IPv4分流)"
     fi
-  elif [ -z "$V6U" ]; then
-    vt_log "警告: 没找到有全局IPv6的物理口, 国内IPv6将回落到VPN"
+  else
+    # 当前网络没有可用 v6 → 清掉旧 v6 表: 让 v6 立即 Network unreachable, 应用秒回 IPv4
+    _n6old=$(ip -6 route show table "$LOCAL_CN_TABLE" 2>/dev/null | grep -c '/')
+    if [ "${_n6old:-0}" -gt 0 ]; then
+      ip -6 route flush table "$LOCAL_CN_TABLE" 2>/dev/null
+      vt_log "国内IPv6: 当前出口无 v6, 已清空 v6 表($_n6old 条, 避免应用卡 5 秒)"
+    fi
   fi
 
   # 高优先级规则: 访问国内IP(IPv4+IPv6)时先查这张表(13001之前), 命中就直连
@@ -718,11 +738,34 @@ dns_cur_spec() { settings get global private_dns_specifier 2>/dev/null; }
 # 注意必须严格匹配 4 段 IP: ping 首行是 "PING x (1.2.3.4) 56(84) bytes",
 # 宽松的 [0-9.]* 会把 "84" 也抓出来, 导致面板误报
 dns_probe_ip() {
-  # v3.6: 带 timeout + </dev/null, 避免 DoT模式下偶发卡住; 失败重试一次
-  _dp=$(timeout 3 ping -c1 -W2 www.youtube.com </dev/null 2>/dev/null | head -n1 | \
+  # v7.40: 先直接查 DNS 拿 A 记录。实测 ping www.youtube.com 每次 2034 ms
+  #   (等 ICMP 回包超时), 而这里只需要解析结果; DNS 查询只要几十毫秒。
+  #   5353 没应答(guard 没跑)时才退回原来的 ping 写法。
+  # v7.40: 加 20 秒结果缓存 —— 守护每 5 轮问一次, 实测冷启动时 chinadns-ng
+  #   要 1~3 秒才回(要等国内外两侧上游赛跑), 缓存后 20 秒只真查一次。
+  _dc=/data/adb/kvt-dnsprobe.cache
+  _dn=$(date +%s 2>/dev/null)
+  _ct=""; _cip=""
+  [ -s "$_dc" ] && { read -r _ct _cip < "$_dc"; }
+  case "$_ct" in ''|*[!0-9]*) _ct="" ;; esac
+  if [ -n "$_ct" ] && [ -n "$_cip" ] && [ $(( _dn - _ct )) -lt 20 ] && [ $(( _dn - _ct )) -ge 0 ]; then
+    printf '%s\n' "$_cip"; return 0
+  fi
+  _dq='\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07youtube\x03com\x00\x00\x01\x00\x01'
+  _dh=$(printf "$_dq" | timeout 3 nc -u -w2 127.0.0.1 5353 2>/dev/null | od -An -tu1 2>/dev/null | tr '\n' ' ')
+  _dip=$(printf '%s' "$_dh" | awk '{for(i=1;i<=NF;i++)b[i]=$i;n=NF;
+    for(i=1;i<=n-15;i++) if(b[i]==192&&b[i+1]==12&&b[i+2]==0&&b[i+3]==1&&b[i+4]==0&&b[i+5]==1){
+      printf "%d.%d.%d.%d",b[i+12],b[i+13],b[i+14],b[i+15]; exit}
+    for(i=1;i<=n-13;i++) if(b[i]==0&&b[i+1]==1&&b[i+2]==0&&b[i+3]==1&&b[i+8]==0&&b[i+9]==4){
+      printf "%d.%d.%d.%d",b[i+10],b[i+11],b[i+12],b[i+13]; exit}}')
+  [ -n "$_dip" ] && {
+    printf '%s %s\n' "$_dn" "$_dip" > "$_dc" 2>/dev/null
+    # 缓存最多 3 条, 免得多进程同时写乱
+    printf '%s\n' "$_dip"; return 0
+  }
+  _dp=$(timeout 2 ping -c1 -W1 www.youtube.com </dev/null 2>/dev/null | head -n1 | \
     sed -n 's/.*(\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)).*/\1/p' | head -n1)
-  [ -n "$_dp" ] || _dp=$(timeout 3 ping -c1 -W2 www.youtube.com </dev/null 2>/dev/null | head -n1 | \
-    sed -n 's/.*(\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)).*/\1/p' | head -n1)
+  [ -n "$_dp" ] && printf '%s %s\n' "$_dn" "$_dp" > "$_dc" 2>/dev/null
   printf '%s\n' "$_dp"
 }
 
@@ -882,23 +925,20 @@ net_ready() {
 # 轻量: 不 ping 域名(避免卡死), 用网关ICMP + 国内表条数判断; 修复用缓存重建+刷netd。
 NET_HEAL_FAIL=0
 HEAL_COOLDOWN=0
-HEAL_LAST_T=0
 
 # ---- v4.7 真实网络探测(修复假阳性) ----
 # 判据: 用系统DNS能否解析国内域名 + 是否有可用默认路由。
 # 不再用"国内表>=5500条"这种静态判据(表在但网关死了会假阳性→永不修复)。
 net_probe_ok() {
-  # 1) 必须有默认路由(主表或策略表)
-  ip route show default 2>/dev/null | grep -q . || \
-    ip route show table all 2>/dev/null | grep -q '^default' || return 1
-  # 2) 真实DNS解析: 国内域名能拿到IP = 网络通(ICMP被封也可用)
-  _pip=$(timeout 3 ping -c1 -W2 www.baidu.com </dev/null 2>/dev/null | head -n1 | \
-         grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n1)
-  [ -n "$_pip" ] && return 0
-  _qip=$(timeout 3 ping -c1 -W2 www.qq.com </dev/null 2>/dev/null | head -n1 | \
-         grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n1)
-  [ -n "$_qip" ] && return 0
-  return 1
+  # v7.40: 把"网络通"和"DNS 通"拆开。旧版第一关就 ping 域名(依赖 DNS),
+  #   DNS 一抖就判成"断网" → 深度重建 2.4 秒 + 刷缓存, 越修越忙
+  #   (实测 31 小时里 11 次深度重建, 大概率都是 DNS 抖动误触)。
+  ip route show table all 2>/dev/null | grep -q '^default' || return 1
+  for _t in 223.5.5.5 1.1.1.1; do
+    timeout 2 ping -c1 -W1 "$_t" </dev/null >/dev/null 2>&1 && return 0
+  done
+  # ICMP 全被封时退回 DNS 探测(两者都失败才算真断网)
+  timeout 2 ping -c1 -W1 www.baidu.com </dev/null >/dev/null 2>&1
 }
 
 # ---- v4.7 切网自动修复(带完整防护, 不死等) ----
@@ -1103,7 +1143,7 @@ dns_v6_reject_ok() {
   # 用 -S 文本匹配而不是 -C: 实测本机 toybox ip6tables 的 -C 对
   # "--dport 53 -j REJECT --reject-with icmp6-port-unreachable" 判定不稳定,
   # 会误判"不存在"→ 每 10 秒重复 -I 一条, 规则无限累积(实测已出现 2 条)。
-  ip6tables -S OUTPUT 2>/dev/null | grep -q -- '--dport 53 -j REJECT'
+  ip6tables -w 1 -S OUTPUT 2>/dev/null | grep -q -- '--dport 53 -j REJECT'
 }
 
 dns_v6_reject_on() {
@@ -1112,21 +1152,26 @@ dns_v6_reject_on() {
   # DNS 走 fe80::1 被污染。改成和 dns_guard 一致: 查所有策略表的物理默认路由。
   ip route show table all 2>/dev/null | grep '^default' | grep -vE 'dev (tailscale0|dummy0|tun|netproxy|reroute)' | grep -q . || return 1
   # 已有规则时顺手去重(只留一条), 避免历史版本累积的多余规则拖慢包处理
-  _vn=$(ip6tables -S OUTPUT 2>/dev/null | grep -c -- '--dport 53 -j REJECT')
-  if [ "${_vn:-0}" -ge 1 ]; then
+  # v7.39: 读失败(xtables 锁被占时 -S 返回空且 rc≠0)不能当成"0 条"去插入,
+  #   否则会重复累积(实测 1000 次调用有 7 次锁失败)。读和写都加 -w。
+  _v6out=$(ip6tables -w 1 -S OUTPUT 2>/dev/null) || return 1
+  [ -n "$_v6out" ] || return 1
+  _vn=$(printf '%s\n' "$_v6out" | grep -c -- '--dport 53 -j REJECT')
+  if [ "$_vn" -ge 1 ]; then
     _vi=1
     while [ "$_vi" -lt "$_vn" ]; do
-      ip6tables -D OUTPUT -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null || break
+      ip6tables -w 1 -D OUTPUT -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null || break
       _vi=$((_vi+1))
     done
     return 0
   fi
-  ip6tables -I OUTPUT 1 -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null
+  ip6tables -w 1 -I OUTPUT 1 -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null || return 1
+  return 0
 }
 
 dns_v6_reject_off() {
   i=0
-  while [ $i -lt 4 ] && ip6tables -D OUTPUT -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null; do i=$((i+1)); done
+  while [ $i -lt 4 ] && ip6tables -w 1 -D OUTPUT -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null; do i=$((i+1)); done
   # 老版本装过 v6 DNAT, 一并清掉(它会指向一个不可达的 v6 服务器, 同样是黑洞)
   if [ -n "$DNS_UPSTREAM6" ]; then
     i=0
@@ -1217,9 +1262,27 @@ dns_dnat_install() {  # $1=上游IP: 把 53 全部改送它, 并抢到链首
 # 于是把已经在黑洞的上游误判成健康(实测把 8.8.8.8 换成了 9.9.9.9, 每个域名解析 5 秒)。
 # 现在用一个随机名字(必然查不到, 但不该卡住), 2 秒内给答复就算通。
 dns_probe_any() {
-  _t0=$(date +%s)
-  ping -c1 -W4 "z$RANDOM$RANDOM.kvt-probe.example" >/dev/null 2>&1
-  _t1=$(date +%s)
+  # v7.39 修: 旧版只剩 return 1(恒失败) → dnat/dot 模式把所有上游都判成不可用,
+  #   永远走"全都不通"分支(撤规则 + private_dns=opportunistic)。
+  #   另外用 ping 域名测上游本身不对: ICMP 可能被封, 且 ping 走的是系统解析器。
+  # 现在直接给当前候选上游发一个 UDP DNS 查询: 3 秒内拿到任意应答就算通。
+  # v7.39 注意: 若 nat OUTPUT 里有 53→5353 的劫持, 发给任何地址的查询都会被改写,
+  #   这时“能应答”只能证明 5353 可用, 所以直接测 5353(系统的真实路径)。
+  #   只有没有劫持时才测候选上游本身。
+  _ptgt="${DNS_UP_ACTIVE:-}"
+  _pport=53
+  if iptables -w 1 -t nat -S OUTPUT 2>/dev/null | grep -q -- 'REDIRECT --to-ports 5353'; then
+    _ptgt=127.0.0.1
+    _pport=5353
+  fi
+  [ -n "$_ptgt" ] || return 1
+  _pq='\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07baidu\x03com\x00\x00\x01\x00\x01'
+  _pr=$(printf "$_pq" | timeout 3 nc -u -w2 "$_ptgt" "$_pport" 2>/dev/null | od -An -tx1 2>/dev/null | head -n1 | tr -d ' \n')
+  [ -n "$_pr" ] || return 1
+  # 必须是一份 DNS 应答: flags 首字节最高位 QR=1(即 hex 第 5 位是 8-f)
+  case "$(printf '%s' "$_pr" | cut -c5)" in
+    8|9|a|b|c|d|e|f|A|B|C|D|E|F) return 0 ;;
+  esac
   return 1
 }
 
@@ -1666,22 +1729,41 @@ dom_gw_for() {
 # 域名定向的互斥锁: 面板保存(domsave) 和守护会同时触发 dom_apply,
 # 两边都 flush+重建会交错(实测状态文件里同一域名出现 ok/bad 两行, 路由计数也偏低)。
 # 本机 toybox 没有可靠的 flock, 用 mkdir 的原子性做锁。
+# v7.39 架构统一: 域名定向锁的唯一所有者是 dom_lock()/dom_unlock()。
+# 旧版主循环自己 mkdir 锁再开子 shell 调 dom_apply, 而 dom_apply 内又调 dom_lock
+# 二次抢锁 → 8 秒后强拆外层刚建的锁 → 主循环下轮又起一个 → 两个重建交错,
+# 表 1604 条数忽多忽少(实测)。现在主循环只做 dom_lock_free 判断并发子 shell,
+# 锁的创建/释放/判活全部收敛到这里。
+# 注意: dom_apply 必须由独立进程 `kvt.sh domapply` 调用 —— 若在 `( ... ) &` 子 shell
+#   里调用, POSIX 的 $$ 仍是父(主守护)pid, dom_lock_free 会永远误判"重建在跑"。
 dom_lock() {
   _dlk=/data/adb/kvt-dom.lock
-  _dli=0
-  while ! mkdir "$_dlk" 2>/dev/null; do
-    _dli=$((_dli+1))
-    if [ "$_dli" -ge 40 ]; then
-      # 残留锁(进程被 kill 掉没解锁): 超过 8 秒就强拆一次, 避免永远卡死
-      rm -rf "$_dlk" 2>/dev/null
-      mkdir "$_dlk" 2>/dev/null || return 1
-      break
-    fi
-    sleep 0.2 2>/dev/null || sleep 1
-  done
+  if mkdir "$_dlk" 2>/dev/null; then
+    printf '%s\n' "$$" > "$_dlk/pid" 2>/dev/null
+    return 0
+  fi
+  # 已有锁: 读持有者, 确定性判活(pid + cmdline 含 kvt.sh, 防 PID 复用)
+  _dp=$(cat "$_dlk/pid" 2>/dev/null)
+  _dalive=0
+  if [ -n "$_dp" ] && [ -d "/proc/$_dp" ] && \
+     tr '\0' ' ' < "/proc/$_dp/cmdline" 2>/dev/null | grep -q 'kvt.sh domapply'; then
+    _dalive=1
+  fi
+  if [ "$_dalive" = "1" ]; then
+    # 已经有一个 dom_apply 在跑 → 直接放弃本次, 绝不强拆(强拆=两个重建交错)
+    return 1
+  fi
+  # 持有者已死 / 旧版空锁 → 立即强拆重抢, 不需要等 180 秒
+  rm -rf "$_dlk" 2>/dev/null
+  mkdir "$_dlk" 2>/dev/null || return 1
+  printf '%s\n' "$$" > "$_dlk/pid" 2>/dev/null
   return 0
 }
-dom_unlock() { rmdir /data/adb/kvt-dom.lock 2>/dev/null; }
+dom_unlock() {
+  # 只删属于自己的锁, 避免误删另一个实例刚抢到的锁
+  [ "$(cat /data/adb/kvt-dom.lock/pid 2>/dev/null)" = "$$" ] || return 0
+  rm -rf /data/adb/kvt-dom.lock 2>/dev/null
+}
 
 # v7.40 残留锁自愈: 主循环原先只判断"锁目录在不在", 而后台子 shell 被 kill 时
 #   不会执行 rmdir → 锁永久残留 → 域名定向(表1604)再也不重建。
@@ -1692,17 +1774,24 @@ dom_unlock() { rmdir /data/adb/kvt-dom.lock 2>/dev/null; }
 #   规则: 锁目录 mtime 超过 180 秒 → 判定残留(子 shell 被 kill, 不会执行 rmdir), 强拆后允许重建。
 dom_lock_free() {
   [ -d /data/adb/kvt-dom.lock ] || return 0
-  _dls=$(stat -c %Y /data/adb/kvt-dom.lock 2>/dev/null)
-  [ -n "$_dls" ] || _dls=0
-  _dln=$(date +%s 2>/dev/null)
-  [ -n "$_dln" ] || _dln=0
-  if [ "$_dls" -gt 0 ] && [ $((_dln - _dls)) -gt 180 ]; then
-    rm -rf /data/adb/kvt-dom.lock 2>/dev/null
-    printf '%s %s\n' "$(date '+%m-%d %H:%M:%S')" \
-      "dom.lock 残留 $((_dln - _dls))s, 已强拆, 允许重建域名定向" >> /data/adb/kvt.log 2>/dev/null
-    return 0
+  _dp=$(cat /data/adb/kvt-dom.lock/pid 2>/dev/null)
+  # 确定性判活: pid 存在 + cmdline 属于本模块 → 真有重建在跑, 不拆
+  if [ -n "$_dp" ] && [ -d "/proc/$_dp" ] && \
+     tr '\0' ' ' < "/proc/$_dp/cmdline" 2>/dev/null | grep -q 'kvt.sh domapply'; then
+    return 1
   fi
-  return 1
+  # 无 pid 文件(旧版空锁) → 用 mtime 兜底, 兼容历史残留
+  if [ -z "$_dp" ]; then
+    _dls=$(stat -c %Y /data/adb/kvt-dom.lock 2>/dev/null)
+    _dln=$(date +%s 2>/dev/null)
+    [ -n "$_dls" ] || _dls=0
+    [ -n "$_dln" ] || _dln=0
+    [ "$_dls" -gt 0 ] && [ $((_dln - _dls)) -le 180 ] && return 1
+  fi
+  rm -rf /data/adb/kvt-dom.lock 2>/dev/null
+  printf '%s %s\n' "$(date '+%m-%d %H:%M:%S')" \
+    "dom.lock 残留(持有者已死/无pid), 已强拆, 允许重建域名定向" >> /data/adb/kvt.log 2>/dev/null
+  return 0
 }
 
 # 应用配置: 清表 → 逐条解析建 /32 路由。结果放 DOM_N(生效条数)/DOM_BAD(失败条数)
@@ -2088,7 +2177,6 @@ app_unlock() { rmdir /data/adb/kvt-app.lock 2>/dev/null; }
 # 机制: 直连App流量在 mangle OUTPUT 打 fwmark(0x4b56); local_probe 扫 conntrack 发现
 #       带该mark的连接卡在SYN_SENT超时, 就把目标IP写成/32到 TABLE_FB(走VPN)。
 FB_MARK_CHAIN=KVT_APPFB
-FB_MARK_DEC=19286            # 0x4b56 十进制
 # ==================== 本机 App 智能回退(默认国内, 不通才走VPN) ====================
 # v7.1 需求: 手机App默认走国内网络, 只有某个目标连不出去时才临时切到VPN。
 # 判据用 conntrack 的 SYN_SENT 超时(连接发不出去), 不做 ping 探测, 省电省CPU。
@@ -2426,12 +2514,20 @@ dl_accel() {
   _dl_pri=$(_dl_primary)
   [ -n "$_dl_pri" ] || return 0
   # ① 采样下载速率(零ping, 只读/proc/net/dev)
-  _dl_b1=$(_dl_rxbytes "$_dl_pri")
-  sleep "$DL_SAMPLE_SEC"
+  # v7.40: 不再在主循环里 sleep 3 秒。上一轮记下 (时间, 字节数), 本轮算差值。
   _dl_b2=$(_dl_rxbytes "$_dl_pri")
-  case "$_dl_b1" in ''|*[!0-9]*) return 0 ;; esac
   case "$_dl_b2" in ''|*[!0-9]*) return 0 ;; esac
-  _dl_kb=$(( (_dl_b2 - _dl_b1) / 1024 / DL_SAMPLE_SEC ))
+  _dl_now=$(date +%s 2>/dev/null)
+  _dl_prev=$(cat /data/adb/kvt-dl.sample 2>/dev/null)
+  printf '%s %s\n' "$_dl_now" "$_dl_b2" > /data/adb/kvt-dl.sample 2>/dev/null
+  _dl_pt=$(printf '%s' "$_dl_prev" | awk '{print $1}')
+  _dl_pb=$(printf '%s' "$_dl_prev" | awk '{print $2}')
+  case "$_dl_pt" in ''|*[!0-9]*) return 0 ;; esac
+  case "$_dl_pb" in ''|*[!0-9]*) return 0 ;; esac
+  _dl_dt=$(( _dl_now - _dl_pt ))
+  [ "$_dl_dt" -ge 2 ] || return 0
+  [ "$_dl_b2" -ge "$_dl_pb" ] || return 0
+  _dl_kb=$(( (_dl_b2 - _dl_pb) / 1024 / _dl_dt ))
   # ② 未在下载 → 撤销之前的加速
   if [ "$_dl_kb" -lt "$DL_THRESHOLD_KB" ]; then
     if [ "$_dl_state" = "1" ]; then
@@ -3028,8 +3124,12 @@ STAT_CN6_CACHED=0
 write_stat_cache() {
   # 计数类要 fork(ping/ip/iptables), 4 秒刷一次足够
   if [ $((TICK % 2)) -eq 0 ]; then
-    STAT_RULES=$(ip rule show 2>/dev/null | grep -cE "lookup $TABLE[[:space:]]*$")
-    STAT_CNRULE=$(ip rule show 2>/dev/null | grep -cE "lookup $CN_TABLE[[:space:]]*$")
+    # v7.40.2 修旧代码: $TABLE=1600 / $CN_TABLE=1601 是 v3.x 的表号, 现在根本没人往这两张表建规则,
+    #   所以面板永远显示"规则 0 / 国内规则 0"(实测 ip rule 里有 45 条 160x 规则)。
+    _rl=$(ip rule show 2>/dev/null)
+    STAT_RULES=$(printf '%s\n' "$_rl" | grep -cE 'lookup 160[0-9]')
+    STAT_CNRULE=$(printf '%s\n' "$_rl" | grep -cE 'lookup 1603')
+    unset _rl
     STAT_CHAINS=$(iptables -S FORWARD 2>/dev/null | grep -c 'KVT_FWD')
     STAT_DOM=$(ip route show table "$DOM_TABLE" 2>/dev/null | grep -cE 'prohibit|via|dev ')
   fi
@@ -3087,10 +3187,19 @@ write_stat_cache() {
   else
     STAT_DNSUP="${DNS_UP_ACTIVE:--}"
   fi
-  printf 'ts=%s\nvpn=%s\ncore=%s\nnp=%s\ntethers=%s\nup=%s\ncn4=%s\ncn6=%s\nrules=%s\ncnrule=%s\nchains=%s\nlocalcn=%s\ndnsmode=%s\ndnsup=%s\ndom=%s\napp4=%s\nfo=%s\nvpnmode=%s\nregion=%s\npid=%s\nusbstate=%s\n' \
+  # v7.40.4 隧道健康探测: 接口在 ≠ 隧道能用。
+  #   实测(切到蜂窝): tailscale0 仍有 IPv4, 但出口节点连不上 → 8.8.8.8 连续 66 秒全失败,
+  #   而模块只看国内可达(baidu 正常) → 面板全绿、fo=0, 用户看到"电报/Google 连不上但没报警"。
+  #   这里每 10 秒穿隧道打一次 1.1.1.1(不在国内表), 结果写进 kvt.stat 的 tunprobe。
+  # 探测在主循环里做(这里写入的文件可能被子 shell 调用, 变量传不回来), 这里只读结果
+  _tp=""
+  [ -s /data/adb/kvt.tunprobe ] && _tp=$(awk '{print $2}' /data/adb/kvt.tunprobe 2>/dev/null)
+  case "$_tp" in ''|*[!0-9-]*) _tp=-1 ;; esac
+  STAT_TUNPROBE=$_tp
+  printf 'ts=%s\nvpn=%s\ncore=%s\nnp=%s\ntethers=%s\nup=%s\ncn4=%s\ncn6=%s\nrules=%s\ncnrule=%s\nchains=%s\nlocalcn=%s\ndnsmode=%s\ndnsup=%s\ndom=%s\napp4=%s\nfo=%s\nvpnmode=%s\nregion=%s\npid=%s\nusbstate=%s\ntunprobe=%s\n' \
     "$(date +%s)" "${VPN:--}" "${CORE:--}" "${NP_BACKEND:-$(np_backend)}" "${TETHERS:--}" "${UPLINK:--}" \
     "${STAT_CN4:-0}" "${STAT_CN6:-0}" "${STAT_RULES:-0}" "${STAT_CNRULE:-0}" "${STAT_CHAINS:-0}" \
-    "$LOCAL_CN" "${STAT_DNSMODE:-off}" "$STAT_DNSUP" "${STAT_DOM:-0}" "${STAT_APP4:-0}" "$STAT_FO" "${VPN_MODE:-auto}" "${REGION:-unknown}" "$$" "${STAT_USBSTATE:--1}" \
+    "$LOCAL_CN" "${STAT_DNSMODE:-off}" "$STAT_DNSUP" "${STAT_DOM:-0}" "${STAT_APP4:-0}" "$STAT_FO" "${VPN_MODE:-auto}" "${REGION:-unknown}" "$$" "${STAT_USBSTATE:--1}" "${STAT_TUNPROBE:--1}" \
     > "$STATUS_CACHE.tmp" 2>/dev/null
   mv -f "$STATUS_CACHE.tmp" "$STATUS_CACHE" 2>/dev/null
 }
@@ -3353,7 +3462,6 @@ watch_loop() {
   # 本机国内直连与热点无关(6000+ 条路由要跑一分钟, 放后面慢慢建)
   [ "$LOCAL_CN" = "1" ] && apply_local_cn >/dev/null 2>&1
   # 启动时从缓存重建(不 ping 域名, 避免卡死), 下次主动刷新才解析
-  : # sim自动重建已禁用(v3.9)
   dom_rebuild_cache >/dev/null 2>&1
   # v3.6: 初始化 MTIME 为当前值, 避免第一轮 mtime 检测误判"配置变化"触发 ping 卡死
   DOM_MTIME=$(stat -c %Y "$DOM_CONF" 2>/dev/null)
@@ -3366,6 +3474,8 @@ watch_loop() {
 
   while :; do
     TICK=$((TICK+1))
+    # v7.40: 每轮只采一次出口, 后面的调用共用(_current_uplink_raw 里有 ping, 很贵)
+    refill_uplink
     # 单实例锁持续校验: 手动重启/看门狗竞态时, 旧实例可能没写锁却还在跑,
     # 两个守护互相 flush 路由表 → 分流时好时坏。连续 2 次确认不属于自己才退出。
     _lockpid=$(cat "$LOCK/pid" 2>/dev/null)
@@ -3410,6 +3520,49 @@ watch_loop() {
     # 需要走原生的两种情况:
     #   ① 用户明确选了 off
     #   ② 用户指定了某个内核, 但它此刻没运行(detect_vpn 返回空) —— 不能让别的VPN偷偷接管
+      # v7.40.7 IPv6 黑洞保护(根因级修复):
+    #   实测(两个 WiFi): 当前出口没有 v6 地址, 但 Tailscale 在表 52 里有 v6 默认路由(fd7a:),
+    #   系统也没有真实 v6 出口 → 应用先试 IPv6 就卡 5 秒:
+    #     curl 默认 https://www.baidu.com = 000/5.0s，电报/谷歌全 000；
+    #     加一条 v6 REJECT 后: baidu=200/0.29s, telegram=302, google=200。
+    #   规则只拦 "全局单播 v6(2000::/3)", 不碰 fd7a/fe80 本地地址。
+    #   不再用“接口有无 v6 地址”猜(实测会误判): 每 60 秒真测一次 ——
+    #   先扯掉规则放行 2 秒试探, 通就继续保持放开, 不通立刻装回快拒。
+    #   实测: 蜂窝直连时 v6 通(baidu 200/0.28s) → 放开; WiFi(VPN) 下 v6 黑洞 → 拒绝。
+    #   判据用"v6 实际走哪里"(稳定、无副作用, 比试探更可靠):
+    #     命中我们自己的国内表 或 直上物理口(rmnet/wlan) → v6 能用 → 放开(删规则)
+    #     仍走隧道(tailscale0/tun 且不在 1603) → v6 黑洞 → 快拒
+    #   实测: 蜂窝下 v6 走 1603→rmnet_data3 → 放开后 v6 baidu=200;
+    #         xiuche WiFi 下 v6 走 table 52 tailscale0 → 快拒后 v4=0.3s。
+    if [ $((TICK % 30)) -eq 1 ]; then
+      _r6=$(ip -6 route get 2400:3200::1 2>/dev/null | head -n1)
+      _d6=$(printf '%s' "$_r6" | sed -n 's/.*dev \([a-z0-9_]*\).*/\1/p')
+      _t6=$(printf '%s' "$_r6" | sed -n 's/.*table \([0-9]*\).*/\1/p')
+      _v6good=0
+      if [ "$_t6" = "$LOCAL_CN_TABLE" ]; then
+        _v6good=1
+      else
+        case "$_d6" in rmnet*|r_rmnet*|ccmni*|wlan*) _v6good=1 ;; esac
+      fi
+      if [ "$_v6good" = "1" ]; then
+        ip6tables -D OUTPUT -d 2000::/3 -j REJECT 2>/dev/null
+      else
+        ip6tables -C OUTPUT -d 2000::/3 -j REJECT 2>/dev/null || \
+          ip6tables -I OUTPUT 1 -d 2000::/3 -j REJECT 2>/dev/null
+      fi
+    fi
+  # v7.40.6 隧道健康探测(必须在主线程做: 变量要留给下面的降级判断)
+    #   接口在 ≠ 出口能用。实测汽修厂 WiFi: tailscale0 有 IP, 但 8.8.8.8/1.1.1.1/电报/谷歌全不通。
+    if [ $((TICK % 10)) -eq 1 ]; then
+      if [ -z "$VPN" ]; then
+        TUN_FAIL=0; STAT_TUNPROBE=-1
+      elif timeout 2 ping -c1 -W1 1.1.1.1 </dev/null >/dev/null 2>&1; then
+        TUN_FAIL=0; STAT_TUNPROBE=1
+      else
+        TUN_FAIL=$(( ${TUN_FAIL:-0} + 1 )); STAT_TUNPROBE=0
+      fi
+      printf '%s %s %s\n' "$(date +%s)" "${STAT_TUNPROBE:--1}" "${TUN_FAIL:-0}" > /data/adb/kvt.tunprobe 2>/dev/null
+    fi
     _vm="${VPN_MODE:-auto}"
     _need_native=0
     _auto_native=0
@@ -3425,16 +3578,33 @@ watch_loop() {
         #   (此前只处理 VPN_MODE=off, 隧道挂掉后分流表仍指向死网卡 → 国内App断网, 西瓜就是这个)
         #   15秒防抖: 避免隧道短暂重连抖动就撤分流
         _novpn_ticks=$(( ${_novpn_ticks:-0} + 1 ))
-        if [ "$_novpn_ticks" -ge 15 ]; then
+        # v7.40 触发式: 网络事件由 net-event.sh 即时记录, 这里只做 3 秒确认,
+        #   不再死等 15 秒; 抖动由下面的"恢复要连续 8 秒"来兜。
+        if [ "$_novpn_ticks" -ge 3 ]; then
           _need_native=1
-          _auto_native=1
-          [ $((TICK % 30)) -eq 1 ] && vt_log "auto模式: 隧道持续不可用(${_novpn_ticks}s), 切原生网络保护本机上网"
+          # v7.40: 只在“刚进入原生态”时记一条。原来每 30 轮打一次
+          #   "隧道持续不可用(31s)", 既是日志噪音, 数字也随时间虚增(计数器不停加)。
+          if [ "${_last_mode:-}" != "off" ]; then
+            vt_log "auto模式: 隧道不可用 ${_novpn_ticks}s, 切原生网络保护本机上网"
+          fi
         fi
       fi
     else
       _novpn_ticks=0
+      _vpn_up_ticks=$(( ${_vpn_up_ticks:-0} + 1 ))
+      # v7.40.6 隧道假死: 接口在、出口不通(实测汽修厂 WiFi 就是这样: tailscale0 有 IP,
+      #   8.8.8.8/1.1.1.1/电报/谷歌全不通, 但模块之前看着一切正常)。
+      #   连续 6 次探测失败(约 60 秒) → 走原生网络, 至少本机能正常上网、不往死隧道里填流量。
+      if [ "${TUN_FAIL:-0}" -ge 6 ]; then
+        _need_native=1
+        if [ "${_last_mode:-}" != "off" ]; then
+          vt_log "隧道出口不通 ${TUN_FAIL} 次探测, 切原生网络(此网络可能连不上出口节点)"
+        fi
+      fi
     fi
     if [ "$_need_native" = "1" ]; then
+      # 进入原生态就重置“隧道已稳定”计数: 之后要连续 8 秒真通才切回(防抖动来回跳)
+      _vpn_up_ticks=0
       # 只在首次进入原生态清理一次(避免每轮 fork 大量 iptables 命令耗电)
       if [ "${_last_mode:-}" != "off" ]; then
         cleanup_rules quiet >/dev/null 2>&1
@@ -3459,6 +3629,13 @@ watch_loop() {
       # (off 时 app_cleanup/dom_cleanup 清过表和状态文件, 它们的 mtime 没变,
       #  守护的"配置 mtime 变化才重建"逻辑不会触发 → 必须在这里显式重建,
       #  否则切回来后咸鱼等 App 的直连规则丢失, 又走 VPN)
+      if [ "${_last_mode:-}" = "off" ] && [ "${_vpn_up_ticks:-0}" -lt 8 ]; then
+        # v7.40 不对称迟滞: 隧道刚回来先观察满 8 秒再切回(防抖动来回跳),
+        #   期间继续走原生网, 不让用户在半成品状态里断网。
+        write_stat_cache
+        sleep "$INTERVAL"
+        continue
+      fi
       if [ "${_last_mode:-}" = "off" ]; then
         native_off >/dev/null 2>&1
         _last_mode="$_vm"
@@ -3493,6 +3670,12 @@ watch_loop() {
   # 切网瞬间 netd 会清掉策略路由表、VPN 隧道会重连。旧逻辑每 30 秒才查一次出口,
   # 且出口名没变(比如都是 wlan0 重连)就不重建 → 网关还是旧的 → 国内全断。
   # 指纹 = 出口设备 + IPv4 网关, 任一变化就重建(2 秒内响应)。
+  # v7.40 触发式: 只有 net-event.sh 写了触发标记(真实网络事件)或每 60 秒,
+  #   才重算这套昂贵指纹(dumpsys + table all + carrier + neigh ≈ 118 ms)。
+  #   没有事件时整块跳过 —— 这才是"不空等"的关键。
+  _trig=$(cat /data/adb/kvt-net.trigger 2>/dev/null); [ -n "$_trig" ] || _trig=0
+  if [ "$_trig" != "${NET_TRIG:-0}" ] || [ $((TICK % 60)) -eq 0 ]; then
+  NET_TRIG="$_trig"
   _nu=$(current_uplink 2>/dev/null | head -n1)
   _ng=""
   [ -n "$_nu" ] && _ng=$(ip -4 route show table all 2>/dev/null | sed -n "s/^default via \([0-9][0-9.]*\) dev $_nu .*/\1/p" | head -n1)
@@ -3541,7 +3724,6 @@ watch_loop() {
       # 域名定向的 /32 主机路由是按当时的网关建的, 换网后网关变了 → 必须重建
       # 换网用缓存CIDR重建(不 ping, 避免卡死), 下次主动刷新才重新解析域名
       dom_rebuild_cache >/dev/null 2>&1
-      : # sim自动重建已禁用(v3.9)
       # 应用直连同理: 表 1605 的默认网关是旧网卡的, 换网后要指到新网卡
       [ -f "$APP_CONF" ] && app_apply >/dev/null 2>&1
       # v4.6: 切网后主动验证+修复, 直到网络真正可用
@@ -3550,6 +3732,7 @@ watch_loop() {
       net_autoheal
     fi
   fi
+  fi  # v7.40 指纹门控(仅在网络事件/60秒时进入)
 
   # 本机分流: 不能只看"规则在不在", 还要看"表里到底有没有路由"。
   # 实测重启/切网后, 1603 的路由会被外部(netd / VPN 重配)清掉而规则还留着;
@@ -3576,8 +3759,9 @@ watch_loop() {
         # IPv6 表空了也要重建(蜂窝口刚起来时 v6 建失败, v4 满 v6 空→国内 IPv6 走 VPN)
         # 但运营商此刻没下发 IPv6 时重建也没用, 先确认物理口有全局 v6 地址再动
         if [ "$_c" -ge 5500 ] && [ "$_c6" -lt 20 ] && [ $((TICK % 10)) -eq 0 ]; then
+          # v7.40.7: 只看当前出口。旧版扫所有网口, 蜂窝有 v6 就重建 → WiFi 下反复写死路由
           _hasv6=0
-          for _vif in $(list_ifaces); do
+          for _vif in $(current_uplink 2>/dev/null | head -n1); do
             case "$_vif" in rmnet*|r_rmnet*|ccmni*|wlan*)
               ip -6 -o addr show dev "$_vif" scope global 2>/dev/null | grep -qE 'inet6 (2|3|2001|240e|2408|2409)' && _hasv6=1 && break ;;
             esac
@@ -3624,7 +3808,6 @@ watch_loop() {
     if [ "$_sm$_se" != "${SIM_CONF_MTIME:-}${SIM_ENABLE_MTIME:-}" ]; then
       SIM_CONF_MTIME="$_sm"; SIM_ENABLE_MTIME="$_se"
       # 不 ping: 面板保存时已解析; 守护只从缓存重建
-      : # sim自动重建已禁用(v3.9)
       vt_log "流量定向模拟: 配置/开关更新, 从缓存重建路由"
 
     fi
@@ -3639,9 +3822,9 @@ watch_loop() {
   #   没有加速, 只能等 TCP 超时回退(实测 youtube 000)。
   # v7.39: 同上, 开机那次也放后台(它也要 47 秒, 不能拖住启动)
   if [ -s "$DOM_CONF" ] && dom_lock_free; then
-    mkdir /data/adb/kvt-dom.lock 2>/dev/null && {
-      ( dom_apply >/dev/null 2>&1; rmdir /data/adb/kvt-dom.lock 2>/dev/null ) &
-    }
+    # 必须起独立进程: 子 shell 里 $$ 仍是父(主守护)pid, 锁会被永远判为"活着"。
+    # 独立进程有自己的 pid 与 `kvt.sh domapply` cmdline, dom_lock_free 才能确定性判活。
+    setsid sh "$MODDIR/bin/kvt.sh" domapply >/dev/null 2>&1 </dev/null &
   fi
   # v7.15 切网后强制重建应用直连表: 蜂窝IP/网关会变(如 10.84.99.126 -> 10.148.53.63),
     #   而 netd 切网时会清空策略表 → 表1605变空 → uidrange规则查空表 → 流量落到下一条规则
@@ -3687,9 +3870,8 @@ watch_loop() {
       #   修法: 放后台跑, 主循环立即继续 —— 域名定向表晚几十秒建好不影响其他功能。
       #   用锁文件保证同一时刻只有一个 dom_apply 在跑, 避免堆积。
       if dom_lock_free; then
-        mkdir /data/adb/kvt-dom.lock 2>/dev/null && {
-          ( dom_apply >/dev/null 2>&1; rmdir /data/adb/kvt-dom.lock 2>/dev/null ) &
-        }
+        # 同上: 独立进程, 锁的 pid 才是真实持有者
+        setsid sh "$MODDIR/bin/kvt.sh" domapply >/dev/null 2>&1 </dev/null &
       fi
     fi
 
@@ -3797,8 +3979,10 @@ watch_loop() {
       # DNS 守护: 私人DNS被改回/解析被污染 → 重新接管(每轮都查, 开销很小)
       [ "$DNS_FIX" = "1" ] && dns_guard
       # hosts 兜底: 每 10 分钟刷新一次(DoH 拿真实IP), 开机 overlay 才生效
-      if [ "$DNS_FIX" = "1" ] && [ $((TICK % 300)) -eq 0 ]; then
-        apply_dns_hosts >/dev/null 2>&1
+      # v7.40: 改后台 + 30 分钟冷却。实测一次更新要查 24 个 DoH(每个 1~6 秒),
+      #   原来同步跑会把主循环堵 7~24 秒。
+      if [ "$DNS_FIX" = "1" ] && [ $((TICK % 300)) -eq 0 ] && [ -f "$MODDIR/bin/hosts-refresh.sh" ]; then
+        setsid sh "$MODDIR/bin/hosts-refresh.sh" </dev/null >/dev/null 2>&1 &
       fi
       # v5.2: 切网后 DNS 污染自动巡检(低频+节流, 内部自己判定 FO/隧道)
       dns_pollution_guard

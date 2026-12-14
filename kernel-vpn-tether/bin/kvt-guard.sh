@@ -22,13 +22,24 @@ pd=$(settings get global private_dns_mode 2>/dev/null)
 [ "$pd" = "off" ] || warn C3 "private_dns=$pd (非off, 853会绕过隧道泄漏)"
 
 # C6: 国内表条数
+#   v7.40.3: 原生态(没隧道/已降级)时 1603 本来就是空的, 不算异常 —— 否则每次巡检都误报。
 cn4=$($IP route show table 1603 2>/dev/null | grep -c '/')
-[ "$cn4" -ge 5500 ] || warn C6 "国内表1603只有$cn4条(<5500, 国内流量可能落VPN)"
-
-# C10: 名单App的UID覆盖(2026-12-11修正: 微信实测只有10382,不存在1010382,去掉误报)
-for u in 10382; do
-  $IP rule show 2>/dev/null | grep -q "uidrange $u-$u lookup 1605" || warn C10 "微信UID $u 无直连规则(小程序漏VPN)"
+_tun6=0
+for _t6 in tailscale0 netproxy xraytun0; do
+  $IP -4 addr show dev "$_t6" 2>/dev/null | grep -q 'inet ' && _tun6=1
 done
+_fo6=$(cat /data/adb/kvt.failopen 2>/dev/null); [ "$_fo6" = "1" ] || _fo6=0
+if [ "$_tun6" = "1" ] && [ "$_fo6" = "0" ]; then
+  [ "$cn4" -ge 5500 ] || warn C6 "国内表1603只有$cn4条(<5500, 国内流量可能落VPN)"
+fi
+
+# C10: 名单App的UID覆盖
+#   v7.40.3: UID 是"某台机器"的属性。先看微信装没装, 没装就不该报警(换机就永远报警)。
+if pm list packages --user 0 2>/dev/null | grep -q 'com.tencent.mm'; then
+  for u in 10382; do
+    $IP rule show 2>/dev/null | grep -q "uidrange $u-$u lookup 1605" || warn C10 "微信UID $u 无直连规则(小程序漏VPN)"
+  done
+fi
 
 # C12: 回退表僵尸项(>600s)
 now=$(date +%s)

@@ -4,8 +4,10 @@ MODDIR=${0%/*}
 
 # v4.8: 先打 remove 标记, 让 dns-lifeline/watchdog 自查退出(否则卸载后每2秒重建KVT_FO)
 touch "$MODDIR/remove" 2>/dev/null
-# 杀掉所有辅助进程(按精确进程名, 不误杀自己)
-for p in $(for x in /proc/[0-9]*; do c=$(tr '\0' ' ' < $x/cmdline 2>/dev/null); case "$c" in sh\ /data/adb/modules/kernel-vpn-tether/bin/*) echo "${x##*/}";; esac; done 2>/dev/null); do
+# 杀掉所有辅助进程(只认本模块目录, 不误杀别的模块)
+# v7.39 修: 旧版只匹配 `sh .../bin/*`, 于是二进制 chinadns-ng 不被杀 → 卸载后仍占 5353,
+#   模块重装时新实例绑不上端口 → DNS 全挂。现在脚本和二进制一起匹配。
+for p in $(for x in /proc/[0-9]*; do c=$(tr '\0' ' ' < $x/cmdline 2>/dev/null); case "$c" in *"/data/adb/modules/kernel-vpn-tether/bin/"*) echo "${x##*/}";; esac; done 2>/dev/null); do
   kill -9 "$p" 2>/dev/null
 done
 sleep 1
@@ -56,8 +58,35 @@ done
 rm -rf /data/adb/kvt-watch.lock
 rm -f /data/adb/kvt.log /data/adb/kvt.state /data/adb/kvt-fallback.cache /data/adb/kvt.dnsup /data/adb/kvt.ytip /data/adb/kvt-cn4.batch /data/adb/kvt-cn6.batch
 
+# v7.39: 不依赖 kvt.sh 是否还能跑, 显式还原系统 DNS 设置并卸载 hosts
+settings put global private_dns_mode opportunistic 2>/dev/null
+settings put global private_dns_specifier "" 2>/dev/null
+umount /system/etc/hosts 2>/dev/null
+
+# v7.39: 状态/锁/缓存全部删干净。旧版只删 watch.lock 和几个文件, 留下 conf/stat/failopen
+#   与 lifeline/watchdog/chinadns/dom 四个锁 → 重装后行为不可预测。
+rm -rf /data/adb/kvt-watch.lock /data/adb/kvt-watchdog.lock /data/adb/kvt-lifeline.lock \
+       /data/adb/kvt-chinadns.lock /data/adb/kvt-dom.lock 2>/dev/null
+rm -f /data/adb/kvt.conf /data/adb/kvt.stat /data/adb/kvt.failopen /data/adb/kvt.state \
+      /data/adb/kvt.log /data/adb/kvt-guard.log /data/adb/kvt.dnsup /data/adb/kvt.ytip \
+      /data/adb/kvt-fallback.cache /data/adb/kvt-native-wifi.cache /data/adb/kvt-wifi-pref.cache \
+      /data/adb/kvt-domcidr.cache /data/adb/kvt-dom.status /data/adb/kvt-apps.status \
+      /data/adb/kvt-dlslast.probe /data/adb/kvt.abroad /data/adb/kvt-cn4.batch /data/adb/kvt-cn6.batch \
+      /data/adb/kvt-lp.* /data/adb/kvt-lp6.* 2>/dev/null
+
 # v6.0: 清理DNS域名分流规则与二进制
 iptables -t nat -S OUTPUT 2>/dev/null | grep 'REDIRECT.*5353' | while read -r _lr; do iptables -t nat -D ${_lr#-A } 2>/dev/null; done
 iptables -t nat -S OUTPUT 2>/dev/null | grep '0x10000000' | grep RETURN | while read -r _lr; do iptables -t nat -D ${_lr#-A } 2>/dev/null; done
 iptables -t mangle -S OUTPUT 2>/dev/null | grep '0x10000000' | while read -r _lr; do iptables -t mangle -D ${_lr#-A } 2>/dev/null; done
 rm -rf /data/adb/kvt-chinadns.lock 2>/dev/null
+
+# v7.39 卸载自检: 把残留写进日志, 下次不用靠猜
+_rej=$(ip6tables -w 1 -S OUTPUT 2>/dev/null | grep -c -- '--dport 53 -j REJECT')
+_nat=$(iptables -w 1 -t nat -S OUTPUT 2>/dev/null | grep -cE -- '5353|KVT_FO|KVT_BOOT')
+_cnp=""
+for _p in $(pidof chinadns-ng 2>/dev/null); do
+  tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null | grep -q 'kernel-vpn-tether/bin/' && _cnp="$_cnp $_p"
+done
+printf '%s 卸载自检: v6_reject=%s nat_dns=%s chinadns_pid=%s private_dns=%s\n' \
+  "$(date '+%m-%d %H:%M:%S')" "${_rej:-?}" "${_nat:-?}" "${_cnp:-none}" \
+  "$(settings get global private_dns_mode 2>/dev/null)" >> /data/adb/kvt-uninstall.log 2>/dev/null

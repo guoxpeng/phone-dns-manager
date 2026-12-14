@@ -7,13 +7,28 @@ KVT=$M/bin/kvt.sh
 LOG=/data/adb/kvt.log
 LOCK=/data/adb/kvt-watchdog.lock
 
-# 单实例锁（mkdir 原子操作）
-mkdir "$LOCK" 2>/dev/null || exit 0
+# ---- 单实例锁 ----
+# v7.40 结构补齐(照搬 ts-watchdog v4.3 已验证实现):
+#   原来是 `mkdir "$LOCK" || exit 0`。/data 重启后不清空, 若看门狗被 kill,
+#   旧锁目录成孤儿 → mkdir 必然失败 → 启动即退出 → 主守护/DNS守护再没人拉起。
+#   现在先判持有者: 活着才退出, 死了就抢锁。cmdline 校验防 PID 复用。
+if ! mkdir "$LOCK" 2>/dev/null; then
+  _olp=$(cat "$LOCK/pid" 2>/dev/null)
+  if [ -n "$_olp" ] && [ -d "/proc/$_olp" ] && \
+     tr '\0' ' ' < "/proc/$_olp/cmdline" 2>/dev/null | grep -q 'kernel-vpn-tether/bin/watchdog.sh'; then
+    exit 0
+  fi
+  rm -rf "$LOCK" 2>/dev/null
+  mkdir "$LOCK" 2>/dev/null || exit 0
+fi
 echo $$ > "$LOCK/pid" 2>/dev/null
-trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM
+# 只删属于自己的锁(照搬主守护 v4.8): 若锁已被新实例接管, 不误删
+trap '[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM
 
 while :; do
-  sleep 20
+  # v7.40.4: 20 秒 → 10 秒。实测杀主守护后 11 秒才被拉起; 10 秒一轮把最坏等待减半。
+  #   每轮开销约 30ms(ps + 几个 /proc 读), 可忽略。
+  sleep 10
   [ -f "$M/disable" ] || [ -f "$M/remove" ] && exit 0
   # 主守护判活
   # v7.38 修「守护卡死没人管」:
@@ -67,5 +82,41 @@ while :; do
   if [ "$_lalive" -eq 0 ] && [ -f "$M/bin/dns-lifeline.sh" ]; then
     printf '%s 看门狗: DNS生命线守护不见了, 重新拉起\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>/dev/null
     setsid sh "$M/bin/dns-lifeline.sh" </dev/null >/dev/null 2>&1 &
+  fi
+  # v7.40 网络事件触发器判活
+  #   v7.40.1 加两项: ①进程被 SIGSTOP/变成僵尸也要算死(实测 SIGSTOP 25 秒没人发现);
+  #            ②它下面的 ip monitor 子进程没了也算死(没监听=收不到事件)。
+  _ealive=0
+  _ep=$(cat /data/adb/kvt-net.lock/pid 2>/dev/null)
+  if [ -n "$_ep" ] && [ -d "/proc/$_ep" ] && \
+     tr '\0' ' ' < "/proc/$_ep/cmdline" 2>/dev/null | grep -q 'net-event.sh'; then
+    _ealive=1
+    _est=$(awk '{print $3}' "/proc/$_ep/stat" 2>/dev/null)
+    case "$_est" in T|t|Z|X) _ealive=0 ;; esac
+    if [ "$_ealive" -eq 1 ]; then
+      _emc=$(ps -A -o PID,PPID,ARGS 2>/dev/null | awk -v p="$_ep" '$2==p && /ip monitor/ {c++} END{print c+0}')
+      [ "${_emc:-0}" -ge 1 ] || _ealive=0
+    fi
+  fi
+  if [ "$_ealive" -eq 0 ]; then
+    # 先把挂死/幽灵的实例杀掉, 再拉新的(否则锁被占着, 新实例会自己退出)
+    _ekilled=0
+    if [ -n "$_ep" ] && [ -d "/proc/$_ep" ]; then
+      printf '%s 看门狗: 网络事件触发器挂死/异常(state=%s), 强制重启\n' "$(date '+%m-%d %H:%M:%S')" "$_est" >> "$LOG" 2>/dev/null
+      kill -9 "$_ep" 2>/dev/null
+      sleep 2
+      _ekilled=1
+    fi
+    if [ -f "$M/bin/net-event.sh" ]; then
+      # 刚刚才因为挂死杀过就不重复记一条"不见了"
+      [ "$_ekilled" = "1" ] || printf '%s 看门狗: 网络事件触发器不见了, 重新拉起\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>/dev/null
+      setsid sh "$M/bin/net-event.sh" </dev/null >/dev/null 2>&1 &
+    fi
+  else
+    # 幽灵写手清理: 不是锁主人、也不是锁主人的子进程(管道子 shell)的 net-event 杀掉
+    _ep2="$_ep"
+    for _q in $(ps -A -o PID,PPID,ARGS 2>/dev/null | awk -v o="$_ep2" '/bin\/net-event\.sh/ {if ($1!=o && $2!=o) print $1}'); do
+      kill -9 "$_q" 2>/dev/null
+    done
   fi
 done

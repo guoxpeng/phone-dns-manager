@@ -7,12 +7,12 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
-  <title>手机DNS管理</title>
+  <title>网络管家 · 私人DNS</title>
   <link rel="stylesheet" href="./styles2.css?v=9">
 </head>
 <body>
   <header>
-    <div class="brand"><span class="brand-dot"></span><h1>手机DNS管理 <span class="ver">v7.2</span></h1></div>
+    <div class="brand"><span class="brand-dot"></span><h1>网络管家 <span class="ver">v7.2</span></h1></div>
     <button id="btn-refresh" class="icon" title="刷新" aria-label="刷新">⟳</button>
   </header>
 
@@ -74,6 +74,10 @@
     <div class="switch-card">
       <div class="switch-info"><div class="switch-title">共享 VPN 给热点</div><div class="switch-desc" id="share-desc">连接热点的人走 VPN</div></div>
       <button id="share-toggle" class="toggle" role="switch" aria-label="共享热点"><span></span></button>
+    </div>
+    <div class="switch-card">
+      <div class="switch-info"><div class="switch-title">USB 网络共享</div><div class="switch-desc" id="usbtether-desc">检测中…</div></div>
+      <button id="usbtether-toggle" class="toggle" role="switch" aria-label="USB网络共享"><span></span></button>
     </div>
     <div class="switch-card">
       <div class="switch-info"><div class="switch-title">NetProxy 核心</div><div class="switch-desc" id="np-desc">检测中…</div></div>
@@ -161,6 +165,6 @@
   })();
   </script>
   <script src="./appnames.js?v=3"></script>
-  <script src="./app2.js?v=13"></script>
+  <script src="./app2.js?v=16"></script>
 </body>
 </html>

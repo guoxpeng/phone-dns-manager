@@ -88,11 +88,19 @@ while :; do
   _now=$(date +%s 2>/dev/null)
   _last_probe=$(cat /data/adb/kvt-dlslast.probe 2>/dev/null)
   [ -n "$_last_probe" ] || _last_probe=0
-  if [ $((_now - _last_probe)) -lt 30 ]; then
+  # v7.39: 上次探测失败时间隔缩到 10 秒, 让"连续 3 次失败"约 30 秒达成
+  #   (旧版固定 30 秒 → 实际要 90 秒才放行 53, 与注释写的约 6 秒不符)。
+  #   正常时仍 30 秒一次, 不增加耗电。
+  _gap=30
+  [ "${_FO_FAIL:-0}" -gt 0 ] && _gap=10
+  if [ $((_now - _last_probe)) -lt "$_gap" ]; then
     continue
   fi
   echo "$_now" > /data/adb/kvt-dlslast.probe 2>/dev/null
   # 判据A(零开销): 隧道接口活着吗? tailscale0/netproxy/xraytun0 任一有IPv4 = 隧道活
+  # v7.39 修: 必须每轮清零。旧版只置 1 不清零, 判过一次"活"之后 _ok 永远是 1,
+  #   隧道接口全消失也可能沿用旧值(只要 1053 还应答), 于是永远撤 KVT_FO。
+  _ok=0
   for _ti in tailscale0 netproxy xraytun0; do
     if ip -4 addr show dev "$_ti" 2>/dev/null | grep -q 'inet '; then _ok=1; break; fi
   done
@@ -102,7 +110,10 @@ while :; do
     # v7.18 修复RCODE提取: -An 已去掉地址列, awk $4 是 flags 低字节(合法应答=0x80|RCODE,
     #   即128/130), 恒≠0 → 1053 永远被判死。正确做法: 取 hex 第7-8位(flags低字节) 再 &0x0f。
     _rh=$(printf "$_q" | timeout 3 nc -u -w2 127.0.0.1 1053 2>/dev/null | od -An -tx1 2>/dev/null | head -n1 | tr -d ' \n')
-    _rc=$(( 0x$(printf '%s' "$_rh" | cut -c7-8) & 0xf ))
+    # v7.40.2: 空应答时 `0x` + 空串会让 $(( )) 报错(表达式为空), _rc 变空字符串。
+    #   显式给个非 0 默认值, 保持"空=不可用"的判定。
+    _rhb=$(printf '%s' "$_rh" | cut -c7-8)
+    case "$_rhb" in ''|*[!0-9a-fA-F]*) _rc=255 ;; *) _rc=$(( 0x$_rhb & 0xf )) ;; esac
     [ "$_rc" = "0" ] || _ok=0
   else
     _ok=0
@@ -155,25 +166,4 @@ while :; do
     iptables -t nat -I OUTPUT $(_dl_fo_pos) -j KVT_FO 2>/dev/null
   printf '%s DNS生命线: DNS全不可用, 放行53走系统DNS\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>/dev/null
   continue
-  continue
-
-  # v4.8: 尊重主守护的FO状态 —— 主守护fo_exit(有VPN)后FO_STATUS=0, 这里不能重建KVT_FO。
-  # 只有主守护明确判定"无隧道降级"(FO=1)且链丢了才补。这样避免和fo_exit打架。
-  [ "$(cat /data/adb/kvt.failopen 2>/dev/null)" = "1" ] || continue
-  _first=$(iptables -t nat -S OUTPUT 2>/dev/null | sed -n '2p')
-  case "$_first" in
-    *"-j KVT_FO"*) continue ;;
-  esac
-  _has=$(iptables -t nat -S KVT_FO 2>/dev/null | grep -c -- 'dport 53 -j ACCEPT')
-  if [ "$_has" -ge 2 ]; then
-    iptables -t nat -D OUTPUT -j KVT_FO 2>/dev/null
-    iptables -t nat -I OUTPUT $(_dl_fo_pos) -j KVT_FO 2>/dev/null
-  else
-    iptables -t nat -N KVT_FO 2>/dev/null
-    iptables -t nat -F KVT_FO 2>/dev/null
-    iptables -t nat -A KVT_FO -p udp --dport 53 -j ACCEPT 2>/dev/null
-    iptables -t nat -A KVT_FO -p tcp --dport 53 -j ACCEPT 2>/dev/null
-    iptables -t nat -I OUTPUT $(_dl_fo_pos) -j KVT_FO 2>/dev/null
-  fi
-  printf '%s DNS生命线: 修复KVT_FO链首\n' "$(date '+%m-%d %H:%M:%S')" >> "$LOG" 2>/dev/null
 done

@@ -85,13 +85,20 @@
     const daemon = Number(r.ckDaemon) === 1;
     setCheck("ck-daemon", daemon ? "ok" : "err", daemon ? "运行中" : "未运行");
     const tunok = Number(r.ckTunok) === 1;
-    setCheck("ck-tunnel", tunok ? "ok" : "warn",
-      (r.tunnel && r.tunnel !== "-" ? r.tunnel : "未检测到") + (tunok ? " · 出口正常" : " · 未接管/无VPN"));
+    // v7.40.4: 接口在 ≠ 隧道能用。切到蜂窝后出口节点可能连不上 → 国外全断但面板全绿。
+    const tprobe = Number(r.tunProbe);
+    const tdead = tunok && tprobe === 0;
+    setCheck("ck-tunnel", !tunok ? "warn" : (tdead ? "warn" : "ok"),
+      (r.tunnel && r.tunnel !== "-" ? r.tunnel : "未检测到") +
+      (!tunok ? " · 未接管/无VPN" : (tdead ? " · 隧道不通（出口节点连不上）" : " · 出口正常")));
+    // v7.40.3: 原生态(没 VPN / 已降级)时不再标红「表异常」「未走 VPN」——那是设计行为
+    const nat = Number(r.ckNative) === 1;
     const cnok = Number(r.ckCnok) === 1;
     setCheck("ck-cn", cnok ? "ok" : "err",
-      "v4 " + (r.ipv4 || 0) + " / v6 " + (r.ipv6 || 0) + " 条" + (cnok ? " · 已生效" : " · 表异常"));
+      nat ? "原生态 · 不走 VPN" : ("v4 " + (r.ipv4 || 0) + " / v6 " + (r.ipv6 || 0) + " 条" + (cnok ? " · 已生效" : " · 表异常")));
     setCheck("ck-cnpath", Number(r.ckCnpath) === 1 ? "ok" : "err", Number(r.ckCnpath) === 1 ? "国内 IP 走国内网" : "国内 IP 疑似走 VPN");
-    setCheck("ck-gwpath", Number(r.ckGwpath) === 1 ? "ok" : "warn", Number(r.ckGwpath) === 1 ? "国外 IP 走 VPN" : "国外 IP 未走 VPN");
+    setCheck("ck-gwpath", nat ? "ok" : (Number(r.ckGwpath) === 1 ? "ok" : "warn"),
+      nat ? "原生态 · 直连" : (Number(r.ckGwpath) === 1 ? "国外 IP 走 VPN" : "国外 IP 未走 VPN"));
     const appok = Number(r.ckAppok) === 1;
     setCheck("ck-app", appok ? "ok" : "warn", appok ? ((r.ckApprule || 0) + " 个应用直连生效") : "无应用直连规则");
     const dnsok = Number(r.ckDnsok) === 1;
@@ -148,6 +155,27 @@
     const abroad = !!r.region && r.region !== "cn" && r.region !== "unknown" && Number(r.regionAuto) !== 0;
     const localcn = Number(r.localCN) === 1 && !abroad;
     const dnsOn = Number(r.dnsFix) === 1;
+
+    // v7.36: 如实反映 USB 共享的三种状态
+    //   usbState=1  USB共享口存在且被接管(电脑走VPN)
+    //   usbState=0  USB共享口存在但没接管(电脑走普通网络)
+    //   usbState=-1 没有USB共享口
+    const usbTether = Number(r.usbtether) === 1;
+    const usbState = Number(r.usbState);
+    $("usbtether-toggle").classList.toggle("on", usbTether);
+    let usbDesc;
+    if (!usbTether) {
+      usbDesc = usbState >= 0
+        ? "关 — USB 共享已开但不接管（电脑走普通网络，插拔数据线不影响本机分流）"
+        : "关 — 不接管 USB 口，插拔数据线不影响本机分流";
+    } else if (usbState === 1) {
+      usbDesc = "开 — 已接管，电脑通过 USB 走 " + (r.tunnel || "VPN");
+    } else if (usbState === 0) {
+      usbDesc = "开 — USB 共享口在，但还没被接管（等守护刷新，最迟 20 秒）";
+    } else {
+      usbDesc = "开 — 未检测到 USB 共享口，请在系统「热点与共享」里打开 USB 网络共享";
+    }
+    $("usbtether-desc").textContent = usbDesc;
 
     $("share-toggle").classList.toggle("on", sharing);
     $("share-desc").textContent = sharing
@@ -836,6 +864,13 @@
         if (!okd) vmLoad();
         setTimeout(() => { checkLoad(true); }, 3000); // 3秒后体检确认生效
       });
+    });
+    $("usbtether-toggle").addEventListener("click", () => {
+      const on = !$("usbtether-toggle").classList.contains("on");
+      // 先动 UI 再发命令: 命令要 root 往返, 不先给反馈会让人以为"点了没反应"
+      $("usbtether-toggle").classList.toggle("on", on);
+      call(["usbtether", on ? "1" : "0"],
+        on ? "已接管 USB 网络共享（插拔数据线不再重建规则）" : "已关闭 USB 网络共享接管");
     });
     $("share-toggle").addEventListener("click", () => {
       const on = !$("share-toggle").classList.contains("on");

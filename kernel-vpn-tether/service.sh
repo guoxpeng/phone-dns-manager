@@ -47,3 +47,9 @@ setsid sh "$MODDIR/bin/watchdog.sh" </dev/null >/dev/null 2>&1 &
 if [ -f "$MODDIR/bin/chinadns-guard.sh" ]; then
   setsid sh "$MODDIR/bin/chinadns-guard.sh" </dev/null >/dev/null 2>&1 &
 fi
+
+# v7.40 网络事件触发器: 监听 netlink(link/route/address/rule), 只有相关变化才写触发标记。
+#   主循环据此立刻反应(不再死等轮询), 空闲时几乎不耗 CPU。
+if [ -f "$MODDIR/bin/net-event.sh" ]; then
+  setsid sh "$MODDIR/bin/net-event.sh" </dev/null >/dev/null 2>&1 &
+fi

@@ -182,6 +182,16 @@ cmd_status() {
   case "$fb" in ''|*[!0-9]*) fb=0 ;; esac
   # v3.7: DNS 权威诊断(同步) —— DoH 拿真IP判断外网是否可用, 系统解析判断是否污染。
   # 一次 status 就返回准确三态, 前端不再依赖异步 dnsdiag 时序(否则初次渲染误显示"被污染")。
+  # v7.40.5: 结果缓存 120 秒。面板每刷新一次就调一次 status,
+  #   原来每次都现场做 2 次 DoH(各最多 3 秒) + 1 次 ping(2 秒) → 实测一次 status 要 8 秒。
+  _dc=/data/adb/kvt.dnsdiag.cache
+  _dn=$(date +%s 2>/dev/null)
+  _ct=""; _cr=""; _cy=""
+  [ -s "$_dc" ] && { IFS='|' read -r _ct _cr _cy < "$_dc"; }
+  case "$_ct" in ''|*[!0-9]*) _ct="" ;; esac
+  if [ -n "$_ct" ] && [ $(( _dn - _ct )) -ge 0 ] && [ $(( _dn - _ct )) -lt 120 ]; then
+    _real="$_cr"; yt="$_cy"
+  else
   _real=$(timeout 4 curl -sS --max-time 3 -H 'accept: application/dns-json' \
     'https://dns.google/resolve?name=www.youtube.com&type=A' 2>/dev/null | \
     grep -oE '"data":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | head -1 | sed 's/.*:"//;s/"//')
@@ -190,6 +200,8 @@ cmd_status() {
     grep -oE '"data":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | head -1 | sed 's/.*:"//;s/"//')
   yt=$(timeout 3 ping -c1 -W2 www.youtube.com </dev/null 2>/dev/null | head -n1 | \
        grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1)
+  printf '%s|%s|%s\n' "$_dn" "$_real" "$yt" > "$_dc" 2>/dev/null
+  fi
   if [ -z "$_real" ]; then
     DNS_STATE="no_network"
   else
@@ -222,9 +234,14 @@ cmd_status() {
   _ck_fo=$(cat /data/adb/kvt.failopen 2>/dev/null); [ "$_ck_fo" = "1" ] || _ck_fo=0
   case "$tunnel" in tailscale*|netproxy|xraytun*|tun*|wg*|sing*|clash*|mihomo*) _ck_tunok=1 ;; *) _ck_tunok=0 ;; esac
   case "$DNS_STATE" in protected) _ck_dnsok=1 ;; *) _ck_dnsok=0 ;; esac
+  # v7.40.3: 原生态(没有隧道 / 已降级 FO=1)时, 1603 为空是正常状态。
+  #   旧逻辑一律要求 ≥5500 条 → 面板标红"表异常", 让用户以为模块坏了。
+  _ck_native=0
+  if [ "$_ck_tunok" = "0" ] || [ "$_ck_fo" = "1" ]; then _ck_native=1; fi
   _ck_cnok=0; [ "${ip4n:-0}" -ge 5500 ] 2>/dev/null && _ck_cnok=1
+  if [ "$_ck_native" = "1" ]; then _ck_cnok=1; _ck_gwpath=1; fi
 
-  ok "\"version\":\"$(json_escape "$ver")\",\"mode\":\"$(json_escape "$mode")\",\"vpnMode\":\"$(json_escape "$vpnmode")\",\"share\":$share,\"usbtether\":$usbtether,\"usbState\":${usbstate:--1},\"ckDaemon\":$dcount,\"ckTunok\":$_ck_tunok,\"ckCnok\":$_ck_cnok,\"ckCnpath\":$_ck_cnpath,\"ckGwpath\":$_ck_gwpath,\"ckApprule\":$_ck_apprule,\"ckAppok\":$([ "$_ck_apprule" -gt 0 ] && echo 1 || echo 0),\"ckDnsok\":$_ck_dnsok,\"ckFo\":$_ck_fo,\"dnsFix\":$dnsfix,\"pnMode\":\"$(json_escape "$pnmode")\",\"region\":\"$(json_escape "$region")\",\"regionAuto\":$rgauto,\"strategy\":\"$strategy\",\"ipv4\":$ip4n,\"ipv6\":$ip6n,\"ipTotal\":$((ip4n+ip6n)),\"dnsUpstream\":\"$(json_escape "$dnsup")\",\"dnsMode\":\"$(json_escape "$dnsmode")\",\"dnsSpec\":\"$(json_escape "$dnsspec")\",\"ytIP\":\"$(json_escape "$yt")\",\"dnsState\":\"$(json_escape "$DNS_STATE")\",\"realIP\":\"$(json_escape "$_real")\",\"localCN\":$localcn,\"localCNRoutes\":$localcnroutes,\"dom\":${S_dom:-0},\"tunnel\":\"$(json_escape "$tunnel")\",\"core\":\"$(json_escape "$core")\",\"netproxy\":\"$(json_escape "$np")\",\"npState\":\"$(json_escape "$nprun")\",\"tethers\":\"$(json_escape "$tethers")\",\"upstream\":\"$(json_escape "$up")\",\"cnDirect\":$cn,\"cnRoutes\":$cnroutes,\"armed\":$armed,\"fallback\":$fb,\"daemon\":$dcount,\"rules\":$rules,\"cnRule\":$cnrule,\"chains\":$chains,\"config\":{}"
+  ok "\"version\":\"$(json_escape "$ver")\",\"mode\":\"$(json_escape "$mode")\",\"vpnMode\":\"$(json_escape "$vpnmode")\",\"share\":$share,\"usbtether\":$usbtether,\"usbState\":${usbstate:--1},\"ckDaemon\":$dcount,\"ckTunok\":$_ck_tunok,\"ckCnok\":$_ck_cnok,\"ckNative\":$_ck_native,\"tunProbe\":$(awk -F= '/^tunprobe=/{print $2+0; exit}' /data/adb/kvt.stat 2>/dev/null || echo -1),\"ckCnpath\":$_ck_cnpath,\"ckGwpath\":$_ck_gwpath,\"ckApprule\":$_ck_apprule,\"ckAppok\":$([ "$_ck_apprule" -gt 0 ] && echo 1 || echo 0),\"ckDnsok\":$_ck_dnsok,\"ckFo\":$_ck_fo,\"dnsFix\":$dnsfix,\"pnMode\":\"$(json_escape "$pnmode")\",\"region\":\"$(json_escape "$region")\",\"regionAuto\":$rgauto,\"strategy\":\"$strategy\",\"ipv4\":$ip4n,\"ipv6\":$ip6n,\"ipTotal\":$((ip4n+ip6n)),\"dnsUpstream\":\"$(json_escape "$dnsup")\",\"dnsMode\":\"$(json_escape "$dnsmode")\",\"dnsSpec\":\"$(json_escape "$dnsspec")\",\"ytIP\":\"$(json_escape "$yt")\",\"dnsState\":\"$(json_escape "$DNS_STATE")\",\"realIP\":\"$(json_escape "$_real")\",\"localCN\":$localcn,\"localCNRoutes\":$localcnroutes,\"dom\":${S_dom:-0},\"tunnel\":\"$(json_escape "$tunnel")\",\"core\":\"$(json_escape "$core")\",\"netproxy\":\"$(json_escape "$np")\",\"npState\":\"$(json_escape "$nprun")\",\"tethers\":\"$(json_escape "$tethers")\",\"upstream\":\"$(json_escape "$up")\",\"cnDirect\":$cn,\"cnRoutes\":$cnroutes,\"armed\":$armed,\"fallback\":$fb,\"daemon\":$dcount,\"rules\":$rules,\"cnRule\":$cnrule,\"chains\":$chains,\"config\":{}"
 }
 
 cmd_set() {
@@ -747,7 +764,13 @@ cmd_check() {
   _fo=$(cat /data/adb/kvt.failopen 2>/dev/null)
   case "$_fo" in 1) _fo=1 ;; *) _fo=0 ;; esac
 
-  ok "\"daemon\":$_dmon,\"tunnel\":\"$(json_escape "$_vpn")\",\"tunnelOK\":$_tun,\"cn4\":$_cn4,\"cn6\":$_cn6,\"cnOK\":$_cnok,\"cnPath\":$_cnpath,\"gwPath\":$_gwpath,\"appRule\":$_apprule,\"appOK\":$_appok,\"appDetail\":\"$(json_escape "$_appdetail")\",\"dnsOK\":$_dnsok,\"ytIP\":\"$(json_escape "$_yip")\",\"failopen\":$_fo"
+  # v7.40.3 原生态判定: 没有隧道或已降级时, 国内表为空、国外直连都是设计行为, 不报错
+  _native=0
+  if [ "$_tun" = "0" ] || [ "$_fo" = "1" ]; then
+    _native=1; _cnok=1; _gwpath=1
+  fi
+
+  ok "\"daemon\":$_dmon,\"tunnel\":\"$(json_escape "$_vpn")\",\"tunnelOK\":$_tun,\"cn4\":$_cn4,\"cn6\":$_cn6,\"cnOK\":$_cnok,\"cnPath\":$_cnpath,\"gwPath\":$_gwpath,\"appRule\":$_apprule,\"appOK\":$_appok,\"appDetail\":\"$(json_escape "$_appdetail")\",\"native\":$_native,\"dnsOK\":$_dnsok,\"ytIP\":\"$(json_escape "$_yip")\",\"failopen\":$_fo"
 }
 
 # 列出所有可以定向的网口(每个网口单列, 面板据此生成下拉)
