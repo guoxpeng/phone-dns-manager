@@ -1,0 +1,32 @@
+DNS 管家 V3.2 核心交接包｜主机测试记录（2026-12-18）
+
+编译环境：Linux x86_64，g++ (Debian 14.2.0-19) 14.2.0
+命令：make test
+编译选项：-std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -pthread
+结果：PASS: 1226 checks (host, simulated backend; no device writes)
+
+命令：ASAN_OPTIONS=detect_leaks=0 make sanitize
+编译选项：-std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread
+结果：PASS: 1226 checks (host, simulated backend; no device writes)
+ASan/UBSan 完成，未报告内存访问错误或未定义行为。
+注意：本执行环境的 LeakSanitizer 在 ptrace 环境无法运行（实际报错
+“LeakSanitizer does not work under ptrace”），最终禁用 leak 检查。因此
+没有通过内存泄露专项测试的结论。手机功耗和长期 RSS 仍需实测。
+
+测试覆盖：应用与共享UID、未选本地、网关优先和双栈判定、陈旧证据、
+保护 DNS 通道、指定节点、差量/缓存保留；事件硬截止、旧代取消和事件合并；
+故障重复1000次不重开预算；事务各阶段故障与过期、守卫顺序、OFF；
+VPN 开关默认关闭、停止前必须已验证独立安全路径、节点锁定阻止停止、
+停止/恢复lease与ACK、外部手动意图改变、命令结果不明锁存；
+同一 Coordinator 内先提交数据面再可选停止VPN；
+真实本地 journal CAS/权限/损坏文件/符号链接拒绝；
+netlink 结构化消息解析、截断/异常/丢失识别。
+
+1226 是测试断言总数（包括1000次故障重复），不是1226个独立真机场景。
+原 RC7 module baseline 与本次收到的源码内容逐文件相同。
+原 ZIP SHA-256：7752f76547574b3602fcf8804cc3cf7b836d32037f6ef2fd3024bdc379f6bdf0
+
+未测试：Android 16/KernelSU 真机、NDK ARM64 编译、实际 DNSResolver 归属、
+iptables/nftables/RPDB guard、实际 VPN 控制API权限和归属、真实解析器二进制、
+实际网络切换延迟、功耗、电量、长期内存、UI/安装/卸载。
+绝不将 mock 作为生产 backend，也不声称此包可直接安装或已无泄漏。

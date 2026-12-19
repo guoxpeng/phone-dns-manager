@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>DNS 管家</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <img src="icon.svg" alt="" width="40" height="40">
+    <div>
+      <h1>DNS 管家</h1>
+      <span class="version" id="version">—</span>
+    </div>
+  </div>
+  <label class="master" title="总开关">
+    <span id="masterLabel">—</span>
+    <input id="masterToggle" type="checkbox" role="switch" disabled>
+    <span class="slider" aria-hidden="true"></span>
+  </label>
+</header>
+
+<main class="container">
+  <!-- ============ 状态 ============ -->
+  <section class="page active" id="page-status">
+    <div class="hero" id="heroCard">
+      <div class="hero-top">
+        <span class="badge unknown" id="stateBadge">读取中</span>
+        <span class="time" id="updatedAt"></span>
+      </div>
+      <h2 id="stateLabel">正在读取状态</h2>
+      <p id="stateReason"></p>
+      <div class="hero-foot">
+        <span id="modeChip" class="chip-ghost">模式 —</span>
+        <span id="confChip" class="chip-ghost">配置 —</span>
+        <span id="appliedChip" class="chip-ghost">应用 —</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row-title"><h3>当前网络</h3><span class="tag" id="netTag">—</span></div>
+      <div class="kv">
+        <div><span>网络</span><strong id="netName">—</strong></div>
+        <div><span>内核 VPN</span><strong id="vpnState">—</strong></div>
+        <div><span>勾选应用出口</span><strong id="protectPath">—</strong></div>
+        <div><span>已选 / 生效</span><strong id="appCounts">—</strong></div>
+      </div>
+    </div>
+
+    <div class="card" id="pendingCard">
+      <div class="row-title"><h3>自动切断内核 VPN</h3><span class="tag" id="cutPhase">未启用</span></div>
+      <p class="hint" id="cutHint">连接科学 WiFi 时自动掐断手机内核 VPN，离开时自动恢复。</p>
+      <label class="check-row">
+        <span><strong>连上科学 WiFi 时自动切断</strong><small id="cutState">未启用</small></span>
+        <input id="autoWifiCut" type="checkbox" role="switch" disabled>
+      </label>
+      <div class="actions" style="margin-top:10px">
+        <button type="button" class="btn secondary" id="btnRestoreVpn" disabled>手动恢复内核 VPN</button>
+      </div>
+    </div>
+
+    <div id="warnBox" class="warn hidden" role="status"></div>
+
+    <div class="card">
+      <div class="actions">
+        <button type="button" class="btn primary" id="btnRefresh">刷新状态</button>
+        <button type="button" class="btn secondary" id="btnReapply" disabled>重新应用</button>
+      </div>
+      <p class="hint" id="latestHint"></p>
+    </div>
+  </section>
+
+  <!-- ============ 应用 ============ -->
+  <section class="page" id="page-apps">
+    <div class="page-head">
+      <h2>应用分流</h2>
+      <p class="hint">勾选即自动保存并置顶；仅勾选的应用走 VPN，未勾选的走本机真实网络。</p>
+    </div>
+    <div class="card">
+      <div class="row-title">
+        <h3>应用列表</h3>
+        <span class="tag" id="selCount">已选 0</span>
+      </div>
+      <label class="field"><span>用户空间</span><select id="userFilter" aria-label="按用户空间筛选"></select></label>
+      <input type="search" id="appSearch" placeholder="搜索中文名称或包名" aria-label="搜索应用" style="margin-top:8px">
+      <label class="check-row">
+        <span><strong>仅看已勾选</strong></span>
+        <input id="chkOnlySelected" type="checkbox">
+      </label>
+      <div class="list" id="appList"></div>
+      <p class="hint" id="appsSourceHint" style="margin-top:8px"></p>
+    </div>
+  </section>
+
+  <!-- ============ 设置 ============ -->
+  <section class="page" id="page-settings">
+    <div class="page-head"><h2>设置</h2></div>
+
+    <div class="card">
+      <h3>科学 WiFi 与 VPN 网关</h3>
+      <p class="hint">连上 WiFi 后填写 <strong>VPN 网关</strong>（如 <strong>192.168.5.2</strong>）即可添加；仅勾选的应用走此网关，未勾选的走本机真实网络。</p>
+      <div class="wifi-form">
+        <div class="wifi-cur-line">
+          <span>当前 WiFi</span>
+          <strong id="wifiCurrent">未读取</strong>
+        </div>
+        <div class="wifi-add-row">
+          <input type="text" id="wifiAddVpnGw" placeholder="VPN 网关（如 192.168.5.2）" aria-label="VPN 网关" disabled>
+          <button type="button" class="btn primary" id="btnAddWifi" disabled>添加</button>
+        </div>
+      </div>
+      <div class="row-title" style="margin-top:14px;margin-bottom:2px">
+        <h3>已添加记录</h3>
+        <span class="tag" id="wifiCount">0</span>
+      </div>
+      <div id="wifiList" class="list"></div>
+    </div>
+  </section>
+</main>
+
+<nav class="tabs" aria-label="页面">
+  <button type="button" class="tab active" data-page="status"><span>◉</span>状态</button>
+  <button type="button" class="tab" data-page="apps"><span>▦</span>应用</button>
+  <button type="button" class="tab" data-page="settings"><span>⚙</span>设置</button>
+</nav>
+
+<div id="toast" class="toast hidden" role="status"></div>
+<script src="appnames.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

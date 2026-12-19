@@ -1,0 +1,19 @@
+#!/system/bin/sh
+# iprt - busybox ip 只认 /etc/iproute2/rt_tables 注册的表号(1615/1616/1617)，
+# /etc 指向只读 erofs。用 unshare -m 独立 mount ns（网络 ns 共享）挂 tmpfs
+# 覆盖 /etc 写入 rt_tables。关键：Linux mount 默认 shared 传播，unshare 后
+# ns 内的 mount 会传播回宿主（曾在 /system/etc 泄漏 126 层 tmpfs），必须先
+# remount,rprivate / 关闭传播再挂。
+case "$*" in
+  *"table 1615"*|*"table 1616"*|*"table 1617"*)
+    exec unshare -m /system/bin/sh -c '
+      mount -o remount,rprivate / 2>/dev/null
+      mount -t tmpfs none /etc 2>/dev/null || exit 127
+      grep -q " /system/etc tmpfs " /proc/mounts || exit 127
+      mkdir -p /etc/iproute2 || exit 127
+      printf "255 local\n254 main\n253 default\n1615 pdm_direct\n1616 pdm_smart\n1617 pdm_vpn\n" > /etc/iproute2/rt_tables || exit 127
+      exec /system/bin/ip "$@"
+    ' iprt "$@" ;;
+  *)
+    exec /system/bin/ip "$@" ;;
+esac

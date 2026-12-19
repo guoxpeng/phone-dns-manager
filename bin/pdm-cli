@@ -1,0 +1,310 @@
+#!/system/bin/sh
+# pdm-cli — V3.2 控制面客户端（Shell 薄入口）
+#
+# 硬约束（整改 C06）：
+#   1. 绝不写 iptables / ip route / dns；绝不执行 VPN up/down。所有请求走 Unix socket
+#      交给唯一写者（pdm_daemon）；本脚本不直接改任何系统状态文件。
+#   2. 所有输入先做单行 + 字符白名单校验，再拼入 JSON；多行输入一律拒绝。
+#   3. 变更请求带 expectedRevision（--rev N，页面读到的版本；缺省才查询当前版本）
+#      与 opId（幂等去重）。冲突返回 stale_revision（exit 1）。
+#   4. 响应为 JSON envelope；{"ok":true...} → exit 0，否则 → exit 1（含 no_socket）。
+#      不重试、不轮询。
+#   5. @PDM_ROOT@ 由 build-module.sh 替换为本模块专属根目录。
+
+SOCK="${PDM_SOCKET:-@PDM_ROOT@/run/pdm.sock}"
+NC_BIN="${PDM_NC:-/system/bin/nc}"
+TIMEOUT="${PDM_RPC_TIMEOUT:-12}"
+REV=""
+
+die() { printf '%s\n' "$*" >&2; exit 2; }
+
+usage() {
+  cat >&2 <<'EOF'
+用法: pdm-cli [--rev N] <命令> [参数]
+  --rev N                      本次写操作使用的配置版本（页面读到的 configRev）
+  status                       只读缓存状态（不触发任何探测）
+  config get
+  config set enabled|abroad|ipv6Auto|autoWifiCut <0|1>
+  config set dns <china> <trust> [ipv6Auto 0|1]
+  config set selected <json数组>
+        数组元素: "package" 或 {"package":"...","user":0,"pinnedExit":""}
+  apply
+  operation get <opId>
+  apps list [offset] [limit] | apps installed
+  wifi list                    当前 WiFi 观察 + 可信 WiFi 列表
+  wifi mark [vpnGateway]       把当前 WiFi 标记为科学 WiFi（可选 VPN 网关，如 192.168.5.2）
+  wifi add <ssid> [vpnGw] [gw] 直接添加/更新科学 WiFi（无需已连接；vpnGw 仅对勾选应用生效）
+  wifi gateway <idx> <ip|clear> 设置/清除第 idx 条科学 WiFi 的 VPN 网关
+  wifi unmark <index>          取消第 index 条科学 WiFi（从 0 开始；带 --rev）
+  dns guard status            读取 DNS 加密状态（系统 Private DNS/DoT）
+  dns guard on <host>         启用 DNS 加密（如 dns.alidns.com）
+  dns guard off               关闭并还原系统原 DNS 设置
+  vpn restore
+  diag | logs | logs clear
+  backup | restore-preview | restore
+  shutdown                     请求 daemon 安全退出（仅 root；卸载/维护用）
+EOF
+  exit 2
+}
+
+# 单行校验：含换行符的输入直接拒绝（避免多行内容骗过 grep 行匹配）
+single_line() {
+  [ "$(printf '%s' "$1" | wc -l | tr -d ' ')" = "0" ]
+}
+
+# DNS 端点：1..253 字节，字符集 [A-Za-z0-9._:-] 和方括号（IPv6 字面量）
+valid_dns_arg() {
+  single_line "$1" || return 1
+  printf '%s\n' "$1" | grep -Eq '^[][A-Za-z0-9._:-]{1,253}$'
+}
+
+is_bool01() { case "$1" in 0|1) return 0 ;; *) return 1 ;; esac; }
+
+# DoT 主机名：FQDN，至少两段，标签 1..63，禁止端口/路径/IP
+valid_dot_host() {
+  single_line "$1" || return 1
+  [ -n "$1" ] && [ "${#1}" -le 253 ] || return 1
+  printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$'
+}
+
+# selected：JSON 数组；元素为字符串或 {"package","user"?,"pinnedExit"?} 对象
+valid_sel_json() {
+  single_line "$1" || return 1
+  [ "${#1}" -le 3800 ] || return 1
+  _es='"[A-Za-z0-9._-]{1,128}"'
+  _eo='\{"package":"[A-Za-z0-9._-]{1,128}","user":[0-9]{1,5}(,"pinnedExit":"[A-Za-z0-9._-]{0,64}")?\}'
+  printf '%s\n' "$1" | grep -Eq "^\[(${_es}|${_eo})(,(${_es}|${_eo}))*\]$" && return 0
+  printf '%s\n' "$1" | grep -Eq '^\[\]$'
+}
+
+gen_opid() {
+  _id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '\r\n')
+  [ -n "$_id" ] || _id="cli-$(date +%s)-$$"
+  printf '%s' "$_id"
+}
+
+# 与 daemon 通信：发送单行 JSON，读回单行 JSON。
+rpc() {
+  _req="$1"
+  if [ ! -S "$SOCK" ]; then
+    printf '{"ok":false,"code":"no_socket","error":"核心未运行或 socket 不存在","latest":false}\n'
+    return 1
+  fi
+  _out=$(printf '%s\n' "$_req" | timeout -k 1 "$TIMEOUT" "$NC_BIN" -U -W "$TIMEOUT" "$SOCK" 2>/dev/null)
+  _rc=$?
+  if [ "$_rc" != 0 ] || [ -z "$_out" ]; then
+    printf '{"ok":false,"code":"rpc_failed","error":"核心无响应(rc=%s)"}\n' "$_rc"
+    return 1
+  fi
+  printf '%s\n' "$_out"
+  case "$_out" in
+    '{"ok":true'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 期望版本：优先用 --rev（页面/调用方读到的版本），缺省查询当前版本（仅手工 CLI 便利）
+need_rev() {
+  if [ -n "$REV" ]; then
+    printf '%s' "$REV"
+    return 0
+  fi
+  _g=$(rpc '{"op":"config.get"}') || { printf '%s\n' "$_g"; return 1; }
+  _n=$(printf '%s' "$_g" | grep -oE '"rev":[0-9]+' | wc -l | tr -d ' ')
+  [ "$_n" = "1" ] || { printf '{"ok":false,"code":"rev_parse_failed","error":"无法从核心响应确定配置版本"}\n'; return 1; }
+  printf '%s' "$_g" | grep -oE '"rev":[0-9]+' | sed 's/^"rev"://'
+}
+
+# 全局 --rev N
+if [ "${1:-}" = "--rev" ]; then
+  REV="${2:-}"
+  case "$REV" in ''|*[!0-9]*) die "--rev 须为非负整数" ;; esac
+  [ "${#REV}" -le 16 ] || die "--rev 过长"
+  shift 2 || true
+fi
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  status) rpc '{"op":"status"}' ;;
+  config)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      get) rpc '{"op":"config.get"}' ;;
+      set)
+        field="${1:-}"; shift || true
+        [ -n "$field" ] || die "缺少字段"
+        case "$field" in
+          enabled|abroad|ipv6Auto|autoWifiCut)
+            is_bool01 "${1:-}" || die "开关值须为 0 或 1"
+            if [ "${1}" = "1" ]; then _jb=true; else _jb=false; fi
+            rev=$(need_rev) || exit 1
+            opid=$(gen_opid)
+            rpc "{\"op\":\"config.set\",\"field\":\"$field\",\"value\":$_jb,\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+            ;;
+          dns)
+            china="${1:-}"; trust="${2:-}"; v6="${3:-}"
+            valid_dns_arg "$china" || die "国内 DNS 非法（单行、1-253 字符白名单）"
+            valid_dns_arg "$trust" || die "可信 DoT 非法（单行、1-253 字符白名单）"
+            if [ -n "$v6" ]; then
+              is_bool01 "$v6" || die "ipv6Auto 须为 0/1"
+              if [ "$v6" = "1" ]; then _jv6=true; else _jv6=false; fi
+            fi
+            rev=$(need_rev) || exit 1
+            opid=$(gen_opid)
+            if [ -n "$v6" ]; then
+              rpc "{\"op\":\"config.set\",\"field\":\"dns\",\"china\":\"$china\",\"trust\":\"$trust\",\"ipv6Auto\":$_jv6,\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+            else
+              rpc "{\"op\":\"config.set\",\"field\":\"dns\",\"china\":\"$china\",\"trust\":\"$trust\",\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+            fi
+            ;;
+          selected)
+            sel="${1:-}"
+            valid_sel_json "$sel" || die "selected 须为单行 JSON 数组（字符串或 {package,user,pinnedExit} 对象）"
+            rev=$(need_rev) || exit 1
+            opid=$(gen_opid)
+            rpc "{\"op\":\"config.set\",\"field\":\"selected\",\"value\":$sel,\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+            ;;
+          *) die "字段无效: $field" ;;
+        esac
+        ;;
+      *) usage ;;
+    esac
+    ;;
+  apply)
+    rev=$(need_rev) || exit 1
+    opid=$(gen_opid)
+    rpc "{\"op\":\"apply\",\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+    ;;
+  operation)
+    [ "${1:-}" = get ] || usage
+    id="${2:-}"
+    printf '%s\n' "$id" | grep -Eq '^[A-Za-z0-9_-]{8,64}$' || die "opId 须为 8-64 位 [A-Za-z0-9_-]"
+    rpc "{\"op\":\"operation.get\",\"id\":\"$id\"}"
+    ;;
+  apps)
+    case "${1:-}" in
+      list|installed)
+        _op="apps.list"; [ "${1:-}" = "installed" ] && _op="apps.installed"
+        _off="${2:-}"; _lim="${3:-}"
+        if [ -n "$_off" ] || [ -n "$_lim" ]; then
+          [ -n "$_off" ] || _off=0
+          printf '%s' "$_off" | grep -Eq '^[0-9]{1,6}$' || die "offset 须为非负整数"
+          if [ -n "$_lim" ]; then
+            printf '%s' "$_lim" | grep -Eq '^[1-9][0-9]{0,2}$' || die "limit 须为 1-500 的整数"
+            rpc "{\"op\":\"$_op\",\"offset\":$_off,\"limit\":$_lim}"
+          else
+            rpc "{\"op\":\"$_op\",\"offset\":$_off}"
+          fi
+        else
+          rpc "{\"op\":\"$_op\"}"
+        fi
+        ;;
+      *) usage ;;
+    esac
+    ;;
+  wifi)
+    case "${1:-}" in
+      list) rpc '{"op":"wifi.list"}' ;;
+      mark)
+        vgw="${2:-}"
+        if [ -n "$vgw" ]; then
+          printf '%s' "$vgw" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || die "vpnGateway 须为合法 IPv4 地址（如 192.168.5.2）"
+        fi
+        rev=$(need_rev) || exit 1
+        opid=$(gen_opid)
+        if [ -n "$vgw" ]; then
+          rpc "{\"op\":\"wifi.mark\",\"vpnGateway\":\"$vgw\",\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+        else
+          rpc "{\"op\":\"wifi.mark\",\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+        fi
+        ;;
+      add)
+        ssid="${2:-}"; vgw="${3:-}"; mgw="${4:-}"
+        [ -n "$ssid" ] || die "缺少 WiFi 名称 (SSID)"
+        single_line "$ssid" || die "SSID 须为单行"
+        [ "${#ssid}" -le 128 ] || die "SSID 过长"
+        if [ -n "$vgw" ] && [ "$vgw" != "clear" ]; then
+          printf '%s' "$vgw" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || die "vpnGateway 须为合法 IPv4 地址（如 192.168.5.2）或 clear"
+        else
+          vgw=""
+        fi
+        if [ -n "$mgw" ] && [ "$mgw" != "clear" ]; then
+          printf '%s' "$mgw" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || die "mainGateway 须为合法 IPv4 地址（如 192.168.5.1）或 clear"
+        else
+          mgw=""
+        fi
+        _jssid=$(printf '%s' "$ssid" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        rev=$(need_rev) || exit 1
+        opid=$(gen_opid)
+        rpc "{\"op\":\"wifi.add\",\"ssid\":\"$_jssid\",\"gateway\":\"$mgw\",\"vpnGateway\":\"$vgw\",\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+        ;;
+      gateway)
+        idx="${2:-}"; vgw="${3:-}"
+        printf '%s' "$idx" | grep -Eq '^[0-9]{1,2}$' || die "index 须为 0-63 的整数"
+        if [ "$vgw" = "clear" ] || [ -z "$vgw" ]; then
+          vgw=""
+        else
+          printf '%s' "$vgw" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || die "vpnGateway 须为合法 IPv4 地址（如 192.168.5.2）或 clear"
+        fi
+        rev=$(need_rev) || exit 1
+        opid=$(gen_opid)
+        rpc "{\"op\":\"wifi.set_gateway\",\"index\":$idx,\"vpnGateway\":\"$vgw\",\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+        ;;
+      unmark)
+        idx="${2:-}"
+        printf '%s' "$idx" | grep -Eq '^[0-9]{1,2}$' || die "index 须为 0-63 的整数"
+        rev=$(need_rev) || exit 1
+        opid=$(gen_opid)
+        rpc "{\"op\":\"wifi.unmark\",\"index\":$idx,\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+        ;;
+      *) usage ;;
+    esac
+    ;;
+  dns)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      guard)
+        act="${1:-}"; host="${2:-}"
+        case "$act" in
+          ''|status)
+            rpc '{"op":"dns.guard.get"}'
+            ;;
+          on)
+            valid_dot_host "$host" || die "DoT 主机名非法（单行 FQDN，如 dns.alidns.com）"
+            rev=$(need_rev) || exit 1
+            opid=$(gen_opid)
+            rpc "{\"op\":\"config.set\",\"field\":\"dnsGuard\",\"value\":true,\"host\":\"$host\",\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+            ;;
+          off)
+            rev=$(need_rev) || exit 1
+            opid=$(gen_opid)
+            rpc "{\"op\":\"config.set\",\"field\":\"dnsGuard\",\"value\":false,\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+            ;;
+          *) usage ;;
+        esac
+        ;;
+      *) usage ;;
+    esac
+    ;;
+  vpn)
+    [ "${1:-}" = restore ] || usage
+    rpc "{\"op\":\"vpn.restore\",\"opId\":\"$(gen_opid)\"}"
+    ;;
+  diag) rpc '{"op":"diag"}' ;;
+  logs)
+    if [ "${1:-}" = clear ]; then
+      rpc "{\"op\":\"logs.clear\",\"opId\":\"$(gen_opid)\"}"
+    else
+      rpc '{"op":"logs"}'
+    fi
+    ;;
+  backup) rpc "{\"op\":\"backup\",\"opId\":\"$(gen_opid)\"}" ;;
+  restore-preview) rpc '{"op":"restore.preview"}' ;;
+  restore)
+    rev=$(need_rev) || exit 1
+    opid=$(gen_opid)
+    rpc "{\"op\":\"restore\",\"expectedRevision\":$rev,\"opId\":\"$opid\"}"
+    ;;
+  shutdown) rpc '{"op":"shutdown"}' ;;
+  *) usage ;;
+esac

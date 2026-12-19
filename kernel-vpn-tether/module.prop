@@ -1,7 +1,0 @@
-id=kernel-vpn-tether
-name=手机DNS管理
-version=v7.41
-versionCode=74
-author=阿修
-description=手机DNS管理 v7.41 触发式架构：netlink 事件监听 + 指纹门控（无事件不重算），守护自身 CPU 约 1.3%（一个核）；隧道掉线 3 秒切换（原 15 秒）、隧道回来观察 8 秒再切回（防抖动）；DNS 探测改 UDP 查询 + 20 秒缓存（原每次 ping 等 2 秒）；网络探测拆开“网络通/DNS通”，不再因 DNS 抖动手动深度重建；hosts 兜底改后台刷新（原同步 24 个 DoH 堵主循环 7~24 秒）；下载采样去掉主循环 sleep 3 秒。 — 三内核(V2Ray/NetProxy/Tailscale)自适应 + DNS防污染 + 国内直连 + 蜂窝保底直连 + 出国本地上网/Tailscale回家。国内网站走国内网络，国外走VPN，FB/X/VPS IP不污染。断网自动修复，关闭模块完全还原生上网。v7.27修开VPN后国内App被强制塞进隧道; v7.29修拔插USB数据线触发全量拆链; v7.30新增USB网络共享开关; v7.31修开WiFi后VPN自动切换触发全量拆链; v7.33修白名单App回退机制改用uidrange策略路由; v7.34补IPv6回退+排除国内IP误回退; v7.35域名定向周期刷新保加速有效; v7.36USB共享开关拉起系统设置页+如实显示共享口状态; v7.37三内核优先级Tailscale优先+关VPN时WiFi优先(带轻量联网校验)+隧道持续不可用时自动切原生网络+回退项TTL 1小时改10分钟+域名定向锁残留自愈+修复dns-lifeline 16处转义损坏。；v7.38 代码清理：移除 5 个从未调用的死函数、appdns_add 的 return 后旧实现、integrity-guard 死文件及 15 个历史备份文件，模块目录由 37 精简到 24；v7.39 安全修复：卸载杀掉二进制 chinadns-ng 并自检残留、启用前校验端口绑定、IPv6 REJECT 加锁去重、DNS 探测改 UDP 查询、DNS 生命线每轮清零并删死代码；v7.41 DNS加固：国内DNS上游由单个119.29.29.29(实测在部分网络整条超时>5s)改为223.5.5.5+114.114.114.114+180.76.76.76三上游并发(chinadns-ng采纳最快返回,实测8~14ms)；install_rules幂等检查新增nat链首校验,发现RETURN不在链首即重建,防NetProxy/sing-box用-I OUTPUT 1抢占53端口劫持DNS(其对部分域名回REFUSED,导致微信小程序"环境加载失败")；mangle规则删除改为按上游IP精确匹配,不再用宽泛的"-d "以免误删其它模块的MARK规则
-webuiIcon=webroot/icon.svg

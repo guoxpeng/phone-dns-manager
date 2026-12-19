@@ -1,0 +1,7 @@
+id=phone-dns-manager
+name=手机DNS管家 (Next)
+version=v2.0.0-rc7
+versionCode=206
+author=Phone DNS Manager
+description=国内 IPv4 自动直连，其他目的地沿用原路由。内置 arm64 解析器和列表，检查加密上游与国内上游后再接管，支持按应用直连与独立规则清理。
+webuiIcon=webroot/icon.svg

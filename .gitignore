@@ -1,0 +1,13 @@
+build-android/
+build-host/
+build/
+dist/
+evidence/
+diff/
+*.zip
+*.tar.gz
+*.exe
+*.o
+*.log
+.DS_Store
+Thumbs.db

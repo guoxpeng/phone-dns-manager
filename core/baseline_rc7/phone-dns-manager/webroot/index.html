@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>手机 DNS 管家</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icon.svg" alt="" width="42" height="42">
+      <div><h1>手机 DNS 管家</h1><span class="version" id="version">KernelSU</span></div>
+    </div>
+    <label class="master-switch">
+      <span>总开关</span>
+      <input id="masterToggle" type="checkbox" role="switch" disabled>
+      <span class="slider" aria-hidden="true"></span>
+    </label>
+  </header>
+  <main class="container">
+    <section class="panel active" id="tab-status" aria-labelledby="nav-status">
+      <div class="hero-card" id="stateCard">
+        <div class="hero-row"><span class="badge" id="stateBadge">检测中</span><span class="time" id="updatedAt"></span></div>
+        <h2 id="stateLabel">正在读取手机网络</h2>
+        <p id="stateReason"></p>
+      </div>
+      <div class="card">
+        <label class="check-row"><span><strong>WiFi VPN 网关</strong><small>标记当前 WiFi 自带 VPN：名单软件走该网关，其余走国内直连。留空保存 = 清除标记。</small></span><input id="vpnGw" inputmode="decimal" placeholder="如 192.168.5.2"></label>
+        <button class="btn secondary full" id="markHome">保存 WiFi VPN 标记</button>
+        <label class="check-row"><span><strong>内核 VPN 常开</strong><small>tailscale 保持连接，不随网络自动切断。关闭后保持关闭，直到在此重新开启。所有切换只在此手动操作。</small></span><input type="checkbox" id="kernelVpn" role="switch"></label>
+        <label class="check-row"><span><strong>带 VPN WiFi 自动掐断内核 VPN</strong><small>连上带 VPN 的 WiFi（旁路由接管）时自动切断 tailscale，避免双隧道冲突。判定出错时可手动关闭此开关。</small></span><input type="checkbox" id="vpnCutSw" role="switch"></label>
+      </div>
+      <div id="warnBox" class="warn-box hidden" role="status"></div>
+      <div class="card metrics" aria-label="当前生效情况">
+        <div><span>网络出口</span><strong id="valUplink">—</strong></div>
+        <div><span>默认数据卡</span><strong id="sim">未知</strong></div>
+        <div><span>远端节点</span><strong>未知 · 不主动探测</strong></div>
+        <div><span>手机 VPN</span><strong id="valVpn">—</strong></div>
+        <div><span>DNS</span><strong id="valDns">—</strong></div>
+        <div><span>当前加密上游</span><strong id="activeDns">—</strong></div>
+        <div><span>IPv6</span><strong id="valIpv6">—</strong></div>
+        <div><span>事件监听</span><strong id="valLoop">—</strong></div>
+        <div><span>国内 IPv4 自动直连</span><strong id="valSmart">—</strong></div>
+        <div><span>应用分流</span><strong id="valRules">—</strong></div>
+      </div>
+      <p id="capability" class="muted">仅响应内核链路、地址、路由和策略事件。无独立 SIM 或远端健康回调。若换卡未伴随网络变化，请手动重新应用。</p>
+      <div class="actions"><button class="btn secondary" id="btnRefresh">刷新状态</button><button class="btn secondary" id="btnReapply">重新应用策略</button></div>
+    </section>
+    <section class="panel" id="tab-wifi" aria-labelledby="nav-wifi">
+      <h2>家庭 Wi‑Fi</h2>
+      <div class="card">
+        <div class="connection"><div><span class="muted">当前连接</span><h3 id="currentWifi">正在读取…</h3></div><span id="wifiMatch" class="pill hidden"></span></div>
+        <p class="muted">请在首页添加当前接入点。下方可管理已保存的网络。未确认 IPv6 支持时限制公网 IPv6。</p>
+      </div>
+      <div class="card"><h3>已标记的网络</h3><div id="wifiList" class="list"></div></div>
+    </section>
+    <section class="panel" id="tab-apps" aria-labelledby="nav-apps">
+      <h2>应用分流</h2><p class="muted">勾选的应用需要 VPN 网络。</p>
+      <div class="card">
+        <h3>已选应用</h3><p id="appsState" class="muted">连接手机 VPN 后才应用分流规则。</p>
+        <div id="selectedApps" class="chips"></div>
+      </div>
+      <div class="card">
+        <h3>UU 远程 · 家庭通道</h3>
+        <label class="check-row"><span><strong>锁定当前 Tailscale 出口节点</strong><small>先选中 UU，并确保当前节点是家庭路由器。仅主用户，优先于其他应用规则。启用后阻止 UU 的 IPv6 和非隧道回退，国外模式下仍有效。关闭总开关会解除限制。</small></span><input type="checkbox" id="homePin" role="switch"></label>
+        <label class="check-row"><span><strong>家庭出口专用加密 DNS</strong><small>仅在识别到锁定的节点并接管 DNS 时，全机可信上游使用阿里 DoT 和备用 DoH。其他节点沿用 DNS 页设置。</small></span><input type="checkbox" id="homeDns" role="switch"></label>
+        <p id="homeState" class="muted"></p>
+        <p class="muted">节点变化按事件响应，有切换延迟。未验证的公网出口不会显示为国内。不会自动切换节点。</p>
+      </div><div class="card">
+        <h3>已选应用的默认出口</h3>
+        <label class="field">应用<select id="policyPkg"></select></label>
+        <label class="field">默认 IPv4 路径<select id="appMode"><option value="auto">公共智能分流</option><option value="direct">公网直连</option><option value="vpn">Tailscale 出口</option><option value="system">跟随系统</option></select></label>
+        <button class="btn primary full" id="modeSave">保存应用出口</button>
+        <p class="muted">此处显示配置。VPN、跟随系统依赖内核能力，实际路径请在下方核对。UU 远程不屏蔽地区探测，不修改授权。</p>
+        <input id="checkIp" type="text" aria-label="查询目的 IPv4" placeholder="目的 IPv4 地址">
+        <button class="btn secondary full" id="checkRoute">仅查询本机路由</button>
+        <pre class="log-box" id="checkResult">公网出口未知</pre>
+      </div><div class="card">
+        <h3>应用 IPv4 例外规则</h3>
+        <p class="muted">每行填包名、IPv4 地址或网段、出口。direct 为直连，vpn 需 Tailscale 出口。更具体的网段优先。保存后在诊断页核对实际规则。</p>
+        <textarea rows="5" id="routes" spellcheck="false" placeholder="com.tencent.mm 目标地址 direct"></textarea>
+        <div class="actions"><button class="btn primary" id="saveRoutes">保存规则</button><button class="btn secondary" id="undoRoutes">恢复上一版</button></div>
+        <p class="muted">暂不支持把应用域名可靠关联到连接。HTTPDNS、共享 CDN、加密 DNS 和旧连接可能影响分流。UU 的裸 IP 探测不经过 DNS，手机直连无法确认路由器最终出口。</p>
+      </div>
+      <div class="card">
+        <div class="section-row"><h3 id="appsTitle">走 VPN 网络</h3><button class="btn secondary" id="btnAutoVpn">标记国外软件</button><button class="btn secondary" id="btnLoadApps">重新读取</button></div>
+        <input type="search" id="appSearch" aria-label="搜索应用" placeholder="搜索应用名称或包名">
+        <div id="appList" class="list"></div>
+      </div>
+    </section>
+    <section class="panel" id="tab-dns" aria-labelledby="nav-dns">
+      <h2>DNS 与 IPv6</h2>
+      <div class="card">
+        <h3>DNS 上游</h3>
+        <label class="field"><span>国内 DNS</span><input type="text" id="cfgChinaDns" autocapitalize="none" spellcheck="false" placeholder="223.5.5.5,119.29.29.29"></label>
+        <label class="field"><span>可信 DoT</span><input type="text" id="cfgTrustDns" autocapitalize="none" spellcheck="false" placeholder="tls://cloudflare-dns.com@1.1.1.1"></label>
+        <label class="check-row"><span><strong>HTTPS DNS 保底</strong><small>DoT 无法连接时，用 Cloudflare DoH 继续域名分流。</small></span><input type="checkbox" id="cfgDohFallback" role="switch"></label>
+        <label class="check-row"><span><strong>允许 VPN 的 IPv6</strong><small>确认隧道有 IPv6 路由后才放行。</small></span><input type="checkbox" id="cfgVpnIpv6" role="switch"></label>
+        <label class="check-row"><span><strong>接管 Magic V2Ray 的 DNS</strong><small>关闭时由 Magic V2Ray 自管。</small></span><input type="checkbox" id="cfgMagicDns" role="switch"></label>
+        <button class="btn primary full" id="btnSaveCfg">保存设置</button>
+      </div>
+      <div class="card">
+        <h3>WiFi VPN 网关（第二个网关）</h3>
+        <p class="muted">标记当前 WiFi 自带 VPN：名单软件走该网关（如旁路由 192.168.5.2），其余国内直连。留空保存 = 清除标记。</p>
+        <label class="field"><span>网关地址</span><input id="dnsVpnGw" inputmode="decimal" autocapitalize="none" spellcheck="false" placeholder="如 192.168.5.2"></label>
+        <button class="btn primary full" id="btnDnsVpnGw">保存网关标记</button>
+      </div>
+      <div class="card">
+        <h3>自定义国内域名</h3>
+        <p class="muted">每行一个域名，仅更改公共 DNS 分类，不保证实际出口。</p>
+        <textarea id="customDomains" rows="4" aria-label="自定义国内域名" autocapitalize="none" spellcheck="false" placeholder="example.cn"></textarea>
+        <button class="btn secondary full" id="btnSaveDomains">保存域名</button>
+      </div>
+    </section>
+    <section class="panel" id="tab-logs" aria-labelledby="nav-logs">
+      <h2>日志与诊断</h2>
+      <div class="card">
+        <h3>本机配置</h3>
+        <p class="muted">备份当前 DNS、应用规则与网络标记。关闭总开关后，可恢复最近一次备份。</p>
+        <div class="actions"><button class="btn secondary" id="backup">备份设置</button><button class="btn secondary" id="restore">恢复备份</button></div>
+        <button class="btn secondary full" id="perf">读取进程资源快照</button>
+      </div>
+      <input type="search" aria-label="筛选日志" id="logQuery" placeholder="输入关键词筛选最近 100 条记录">
+      <button class="btn secondary" id="filterLogs">筛选日志</button>
+      <div class="actions"><button class="btn primary" id="btnLoadDiag">检查实际生效规则</button><button class="btn secondary" id="btnLoadLogs">运行日志</button></div>
+      <button id="clearLog" class="btn secondary">清空日志</button><pre id="logOut" class="log-box" tabindex="0" aria-label="日志与诊断输出"></pre>
+    </section>
+  </main>
+  <nav class="tabs" aria-label="模块功能">
+    <button class="tab active" data-tab="status" id="nav-status" aria-current="page"><span aria-hidden="true">◉</span>状态</button>
+    <button class="tab" data-tab="wifi" id="nav-wifi"><span aria-hidden="true">⌂</span>Wi‑Fi</button>
+    <button class="tab" data-tab="apps" id="nav-apps"><span aria-hidden="true">▦</span>应用</button>
+    <button class="tab" data-tab="dns" id="nav-dns"><span aria-hidden="true">⇄</span>DNS</button>
+    <button class="tab" data-tab="logs" id="nav-logs"><span aria-hidden="true">≡</span>诊断</button>
+  </nav>
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script src="appnames.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

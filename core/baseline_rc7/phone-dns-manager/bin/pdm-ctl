@@ -1,0 +1,435 @@
+#!/system/bin/sh
+MODDIR=${0%/bin/*}
+. "$MODDIR/lib/common.sh"
+. "$MODDIR/lib/probe.sh"
+. "$MODDIR/lib/firewall.sh"
+. "$MODDIR/lib/dns.sh"
+. "$MODDIR/lib/policy.sh"
+
+ensure_dirs
+load_config
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+ok() { printf '{"ok":true}\n'; }
+cfg_lock="$RUN_DIR/config.lock"
+lock_edit() {
+  acquire_lock "$cfg_lock" config 8 || fail "已有配置任务在执行"
+  trap 'release_lock "$cfg_lock"; [ -z "$pending" ] || rm -f "$pending"' EXIT
+  load_config
+}
+changed() {
+  [ -f "$DISABLED_FLAG" ] || notify_loop || fail "已保存，但监听未就绪"
+}
+package_name() { printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$'; }
+flag() { [ "$1" = 0 ] || [ "$1" = 1 ]; }
+
+uid_rules() {
+  local pref
+  pref=$(cat "$PREF_UID_FILE" 2>/dev/null) || return 0
+  /system/bin/ip -4 rule show pref "$pref" lookup "$PDM_DIRECT_TABLE" 2>/dev/null |
+    awk '{for(i=1;i<NF;i++) if($i=="uidrange") print $(i+1)}'
+}
+
+status_json() {
+  local enabled=1 state mon=0 pid dns=0 nat=0 v6=0 count
+  local original="$STATUS_FILE" busy=0
+  STATUS_FILE=$(mktemp "$RUN_DIR/status.XXXXXX") || fail "状态快照不可用"
+  trap 'rm -f "$STATUS_FILE"' EXIT
+  [ ! -d "$APPLY_LOCK" ] || busy=1
+  if [ -f "$original" ]; then cat "$original" > "$STATUS_FILE" || busy=1; fi
+  [ ! -f "$DISABLED_FLAG" ] || enabled=0
+  state=$(kv_get "$STATUS_FILE" STATE)
+  if [ "$enabled" = 0 ]; then state=P0; fi
+  pid=$(cat "$MON_PID_FILE" 2>/dev/null)
+  [ -n "$pid" ] && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = /system/bin/ip ] && mon=1
+  dns_is_running && dns=1
+  dns_nat_is_first && nat=1
+  ip6tables -w 1 -t filter -C OUTPUT -j PDM_V6_BLOCK 2>/dev/null && v6=1
+  count=$(uid_rules | awk 'END{print NR}')
+  probe_default_sim
+  probe_uplink
+  probe_wifi_ssid
+  probe_home_wifi
+  printf '{'
+  local opid
+  opid=$(cat "$RUN_DIR/observer.pid" 2>/dev/null)
+  local home_result
+  home_result=$(cat "$RUN_DIR/home.status" 2>/dev/null)
+  if [ "$home_result" = tunnel ]; then
+    home_observing && [ "$(home_id)" = "$(cat "$HOME_PIN" 2>/dev/null)" ] &&
+      [ -s "$RUN_DIR/home.allow" ] && home_default_ready && home_rules_ready || home_result=unsupported
+  fi
+  printf '"home_dns":%s,"upstream":"%s",' "$([ -f "$HOME_DNS" ] && echo 1 || echo 0)" "$(json_esc "$(kv_get "$STATUS_FILE" DNS_UPSTREAM)")"
+  printf '"home_pin":%s,"home_state":"%s",' "$([ -s "$HOME_PIN" ] && echo 1 || echo 0)" "$(json_esc "$home_result")"
+  printf '"settings_observer":%s,' "$([ -n "$opid" ] && tr '\0' '\n' < "/proc/$opid/cmdline" 2>/dev/null | grep -Fxq "$MODDIR/bin/settings-event.sh" && echo 1 || echo 0)"
+  printf '"ambiguous":%s,"sim_slot":"%s","sub_id":"%s","mccmnc":"%s","roaming":"%s",' "$AMBIGUOUS" "$SIM_SLOT" "$SUB_ID" "$SIM_MCCMNC" "$ROAMING"
+  printf '"version":"%s",' "$(kv_get "$MODDIR/module.prop" version)"
+  printf '"smart_active":%s,' "$(smart_healthy && echo 1 || echo 0)"
+  printf '"enabled":%s,"state":"%s",' "$enabled" "$(json_esc "$state")"
+  printf '"state_label":"%s",' "$(json_esc "$(kv_get "$STATUS_FILE" STATE_LABEL)")"
+  printf '"reason":"%s",' "$(json_esc "$(kv_get "$STATUS_FILE" REASON)")"
+  printf '"updated_at":"%s",' "$(json_esc "$(kv_get "$STATUS_FILE" UPDATED_AT)")"
+  printf '"uplink_dev":"%s","uplink_type":"%s",' "$(json_esc "$UPLINK_DEV")" "$UPLINK_TYPE"
+  printf '"wifi_ssid":"%s","wifi_bssid":"%s","is_home_wifi":%s,' "$(json_esc "$WIFI_SSID")" "$WIFI_BSSID" "$IS_HOME_WIFI"
+  printf '"home_wifi_vpn":%s,"gw_map_active":%s,"cn_gw":"%s","vpn_gw":"%s","active_gw":"%s",' \
+    "$(kv_get "$STATUS_FILE" HOME_WIFI_VPN | grep -Ex '[01]' || echo 0)" \
+    "$(kv_get "$STATUS_FILE" GW_MAP_ACTIVE | grep -Ex '[01]' || echo 0)" \
+    "$(json_esc "$(kv_get "$STATUS_FILE" CN_GW)")" \
+    "$(json_esc "$(kv_get "$STATUS_FILE" VPN_GW)")" \
+    "$(json_esc "$(kv_get "$STATUS_FILE" ACTIVE_GW)")"
+  printf '"vpn_apps":%s,"vpn_domains":%s,' \
+    "$(grep -c ' vpn$' "$APP_MODES" 2>/dev/null || echo 0)" \
+    "$(grep -cve '^[[:space:]]*$\|^#' "$VPN_DOMAINS_FILE" 2>/dev/null || echo 0)"
+  printf '"vpn_active":%s,"vpn_core":"%s","ts_active":%s,' \
+    "$(kv_get "$STATUS_FILE" VPN_ACTIVE | grep -Ex '[01]' || echo 0)" \
+    "$(json_esc "$(kv_get "$STATUS_FILE" VPN_CORE)")" \
+    "$(kv_get "$STATUS_FILE" TS_ACTIVE | grep -Ex '[01]' || echo 0)"
+  printf '"kernel_vpn_intent":"%s",' "$(json_esc "$(cat "$KERNEL_VPN_INTENT" 2>/dev/null || echo on)")"
+  printf '"vpn_cut_switch":"%s",' "$(json_esc "$(cat "$VPN_CUT_SWITCH" 2>/dev/null || echo on)")"
+  printf '"dns_mode":"%s","ipv6_mode":"%s",' "$(json_esc "$(kv_get "$STATUS_FILE" DNS_MODE)")" \
+    "$(json_esc "$(kv_get "$STATUS_FILE" IPV6_MODE)")"
+  printf '"warn_double_vpn":%s,' "$(kv_get "$STATUS_FILE" WARN_DOUBLE_VPN | grep -Ex '[01]' || echo 0)"
+  printf '"monitor_alive":%s,"chinadns_alive":%s,"dns_nat_active":%s,"v6_block_active":%s,"uid_rule_count":%s,' \
+    "$mon" "$dns" "$nat" "$v6" "$count"
+  if [ -d "$APPLY_LOCK" ] || { [ -f "$original" ] && ! cmp -s "$original" "$STATUS_FILE"; }; then busy=1; fi
+  printf '"transition":%s,' "$busy"
+  printf '"has_chinadns_bin":%s}\n' "$([ -x "$CHINADNS_BIN" ] && echo 1 || echo 0)"
+}
+
+cmd="$1"
+shift
+case "$cmd" in
+  power) exec sh "$MODDIR/bin/power.sh" "$1" ;;
+  kernel-vpn)
+    case "$1" in on|off) ;; *) fail "参数为 on 或 off" ;; esac
+    printf '%s' "$1" > "$KERNEL_VPN_INTENT" || fail "无法写入意图"
+    if [ "$1" = on ]; then
+      _out=$(timeout -k 1 8 /data/adb/ksu/bin/tailscale up 2>&1)
+      case "$_out" in *"requires mentioning"*)
+        _cmd=$(printf '%s\n' "$_out" | sed -n 's/^[[:space:]]*\(tailscale up .*\)$/\1/p' | head -n1)
+        [ -n "$_cmd" ] && timeout -k 1 8 sh -c "$(printf '%s' "$_cmd" | sed 's|^tailscale |/data/adb/ksu/bin/tailscale |')" >/dev/null 2>&1 ;;
+      esac
+      rm -f "$VPN_CUT_FLAG"
+      pdm_log "面板：内核 VPN 常开已开启 (tailscale up)"
+    else
+      timeout -k 2 10 /data/adb/ksu/bin/tailscale down >/dev/null 2>&1
+      pdm_log "面板：内核 VPN 已手动关闭 (tailscale down)"
+    fi
+    changed; ok ;;
+  vpn-cut)
+    case "$1" in on|off) ;; *) fail "参数为 on 或 off" ;; esac
+    printf '%s' "$1" > "$VPN_CUT_SWITCH" || fail "无法写入开关"
+    pdm_log "面板：带 VPN WiFi 自动掐断内核 VPN 已$([ "$1" = on ] && echo 开启 || echo 关闭)"
+    changed; ok ;;
+  status) status_json ;;
+  apply)
+    [ ! -f "$DISABLED_FLAG" ] || fail "总开关已关闭"
+    notify_loop apply || fail "事件监听未启动"
+    ok ;;
+  home-dns)
+    flag "$1" || fail "开关参数无效"
+    lock_edit
+    if [ -s "$HOME_DNS" ] && [ ! -s "$HOME_RESOLVER" ]; then
+      legacy=$(cat "$HOME_DNS")
+      if valid_upstreams domestic "$legacy"; then printf '%s\n' "$legacy" > "$HOME_RESOLVER" || fail "保存地址失败"; fi
+    fi
+    if [ "$1" = 1 ]; then : > "$HOME_DNS" || fail "保存失败"; else rm -f "$HOME_DNS" || fail "移除失败"; fi
+    changed; ok ;;
+  home-pin)
+    flag "$1" || fail "开关参数无效"
+    lock_edit
+    if [ "$1" = 1 ]; then
+      grep -Fxq com.netease.uuremote "$DIRECT_APPS_FILE" || fail "请先选中 UU 远程"
+      node=$(home_id)
+      [ -n "$node" ] || fail "没有已连接的 Tailscale 出口"
+      pending="$HOME_PIN.tmp.$$"
+      echo "$node" > "$pending" && mv "$pending" "$HOME_PIN" || fail "保存失败"
+    else
+      rm -f "$HOME_PIN"
+    fi
+    changed; ok ;;
+  cfg-get)
+    printf '{"china_dns":"%s","trust_dns":"%s","vpn_has_ipv6":%s,"magic_v2ray_dns_takeover":%s,"dns_doh_fallback":%s}\n' \
+      "$(json_esc "$CHINA_DNS")" "$(json_esc "$TRUST_DNS")" \
+      "$VPN_HAS_IPV6" "$MAGIC_V2RAY_DNS_TAKEOVER" "$DNS_DOH_FALLBACK"
+    ;;
+  cfg-save)
+    lock_edit
+    CHINA_DNS=$(printf '%s' "$1" | sed 's#udp://##g; s/[[:space:]]//g')
+    TRUST_DNS=$(printf '%s' "$2" | tr -d ' ')
+    [ "$TRUST_DNS" != 'tls://1.1.1.1' ] || TRUST_DNS='tls://cloudflare-dns.com@1.1.1.1'
+    valid_upstreams domestic "$CHINA_DNS" || fail "国内上游须填写逗号分隔的 IPv4 地址"
+    valid_upstreams trusted "$TRUST_DNS" || fail "可信上游请填写 tls://域名@IPv4，可附 #端口"
+    flag "$3" && flag "$4" && flag "$5" || fail "开关值无效"
+    VPN_HAS_IPV6="$3"
+    MAGIC_V2RAY_DNS_TAKEOVER="$4"
+    DNS_DOH_FALLBACK="$5"
+    save_config || fail "保存配置失败"
+    changed; ok
+    ;;
+  wifi-list)
+    printf '['
+    sep=
+    if [ -f "$HOME_WIFI_FILE" ]; then
+      while IFS='|' read -r ssid bssid v6 stamp wvpn; do
+        [ -n "$ssid" ] || continue
+        case "$bssid" in ipv6_vpn=*) bssid= ;; esac
+        case "$v6" in yes|no) ;; *) v6=unknown ;; esac
+        # VPN 网关来自 gw-map(标记即填网关)；有值=该WiFi自带VPN
+        gw=$(awk -F'|' -v s="$ssid" '$1==s{print $4;exit}' "$GW_MAP_FILE" 2>/dev/null)
+        printf '%s{"ssid":"%s","bssid":"%s","v6":"%s","vpn_gw":"%s"}' "$sep" "$(json_esc "$ssid")" "$(json_esc "$bssid")" "$v6" "$(json_esc "$gw")"
+        sep=,
+      done < "$HOME_WIFI_FILE"
+    fi
+    printf ']\n'
+    ;;
+  wifi-vpn)
+    # 用法: wifi-vpn <ssid> <bssid> <vpn_gw>   填网关=标记该WiFi自带VPN(场景:名单软件走网关)
+    #       wifi-vpn <ssid> <bssid> -           清除标记(恢复:名单软件走内核VPN)
+    [ -n "$1" ] && [ -n "$2" ] || fail "SSID/BSSID 不能为空"
+    case "$1$2" in *'|'*) fail "字段不能含 |" ;; esac
+    lock_edit
+    if [ "$3" = "-" ] || [ -z "$3" ]; then
+      pending="$GW_MAP_FILE.tmp.$$"
+      S="$1" awk -F'|' '$1!=ENVIRON["S"]' "$GW_MAP_FILE" 2>/dev/null > "$pending" || : > "$pending"
+      mv -f "$pending" "$GW_MAP_FILE"
+      # 兼容:同步清 home-wifi 第5字段旧标记
+      pending="$HOME_WIFI_FILE.tmp.$$"
+      S="$1" awk -F'|' 'BEGIN{OFS="|"} $1==ENVIRON["S"] {$5=0} {print}' "$HOME_WIFI_FILE" > "$pending" 2>/dev/null || true
+      mv -f "$pending" "$HOME_WIFI_FILE" 2>/dev/null || true
+      changed; ok; fi
+    printf '%s' "$3" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || fail "VPN 网关 IPv4 无效"
+    # 国内网关: 保留该WiFi已有记录的,否则取当前系统网关
+    cn=$(awk -F'|' -v s="$1" '$1==s{print $3;exit}' "$GW_MAP_FILE" 2>/dev/null)
+    [ -n "$cn" ] || { probe_uplink; cn="$UPLINK_GW"; }
+    [ -n "$cn" ] || fail "无法确定国内网关"
+    pending="$GW_MAP_FILE.tmp.$$"
+    S="$1" awk -F'|' '$1!=ENVIRON["S"]' "$GW_MAP_FILE" 2>/dev/null > "$pending" || : > "$pending"
+    printf '%s|%s|%s|%s\n' "$1" "${2:--}" "$cn" "$3" >> "$pending"
+    mv -f "$pending" "$GW_MAP_FILE" || fail "更新失败"
+    changed; ok ;;
+  gw-map-get)
+    [ -f "$GW_MAP_FILE" ] && cat "$GW_MAP_FILE" || true ;;
+  gw-map-set)
+    # 用法: gw-map-set <ssid> <bssid|-> <cn_gw> <vpn_gw>；ssid 传空=清除
+    lock_edit
+    if [ -z "$1" ]; then rm -f "$GW_MAP_FILE"; changed; ok; fi
+    [ -n "$1" ] && [ -n "$2" ] || fail "SSID/BSSID 不能为空"
+    case "$1$2$3$4" in *'|'*) fail "字段不能含 |" ;; esac
+    printf '%s' "$3" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || fail "国内网关 IPv4 无效"
+    printf '%s' "$4" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || fail "VPN 网关 IPv4 无效"
+    pending="$GW_MAP_FILE.tmp.$$"
+    printf '%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" > "$pending" || fail "写入失败"
+    mv -f "$pending" "$GW_MAP_FILE" || fail "更新失败"
+    changed; ok ;;
+  wifi-v6)
+    case "$3" in yes|no|unknown) ;; *) fail "IPv6 状态无效" ;; esac
+    lock_edit
+    pending="$HOME_WIFI_FILE.tmp.$$"
+    S="$1" B="$2" V="$3" awk -F'|' 'BEGIN{OFS="|"} $1==ENVIRON["S"] && $2==ENVIRON["B"] && $2!="" {$3=ENVIRON["V"];found=1} {print} END{if(!found)exit 1}' "$HOME_WIFI_FILE" > "$pending" || fail "未找到已保存的接入点"
+    mv -f "$pending" "$HOME_WIFI_FILE" || fail "更新失败"
+    changed; ok ;;
+  wifi-mark|wifi-del)
+    lock_edit
+    touch "$HOME_WIFI_FILE" || fail "无法写入家庭网络列表"
+    pending="$HOME_WIFI_FILE.tmp.$$"
+    if [ "$cmd" = wifi-mark ]; then
+      probe_uplink; probe_wifi_ssid
+      ssid="$WIFI_SSID"; bssid="$WIFI_BSSID"
+      [ -n "$ssid" ] && [ -n "$bssid" ] || fail "未能读取当前 Wi‑Fi"
+      case "$ssid" in *'|'*) fail "Wi‑Fi 名称含不支持的字符 |" ;; esac
+      S="$ssid" B="$bssid" awk -F'|' '$1!=ENVIRON["S"] || ($2!=ENVIRON["B"] && $2!~/^ipv6_vpn=/)' \
+        "$HOME_WIFI_FILE" > "$pending" || fail "无法保存家庭标记"
+      case "$1" in yes|no|unknown) v6=$1 ;; *) v6=unknown ;; esac
+      # 保留该条已有的 VPN 标记（第5字段），避免重新标记时丢失
+      OLDVPN=$(S="$ssid" B="$bssid" awk -F'|' '$1==ENVIRON["S"] && $2==ENVIRON["B"] {print $5; exit}' "$HOME_WIFI_FILE")
+      case "$OLDVPN" in 1) wvpn=1 ;; *) wvpn=0 ;; esac
+      printf '%s|%s|%s|%s|%s\n' "$ssid" "$bssid" "$v6" "$(date +%s)" "$wvpn" >> "$pending" || fail "无法保存家庭标记"
+    else
+      S="$1" B="$2" awk -F'|' '$1!=ENVIRON["S"] || ($2!=ENVIRON["B"] && !(ENVIRON["B"]=="" && $2~/^ipv6_vpn=/))' \
+        "$HOME_WIFI_FILE" > "$pending" || fail "无法移除家庭标记"
+    fi
+    mv -f "$pending" "$HOME_WIFI_FILE" || fail "无法更新家庭网络列表"
+    changed; ok
+    ;;
+  apps-installed)
+    timeout 10 pm list packages -3 2>/dev/null | awk -F: '
+      BEGIN {printf "["}
+      $2 ~ /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/ {printf "%s\"%s\"", sep, $2; sep=","}
+      END {print "]"}'
+    ;;
+  apps-state)
+    printf '{"title":"走 VPN 网络","apps":['
+    timeout 10 pm list packages -3 2>/dev/null | awk -F: '{print $2}' > "$RUN_DIR/_pkgs.tmp"
+    awk -v modes="$APP_MODES" '
+      BEGIN {
+        while ((getline line < modes) > 0) {
+          split(line, a, " ");
+          if (a[1] != "" && a[2] != "") m[a[1]] = a[2];
+        }
+        close(modes);
+        sep = "";
+      }
+      /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/ {
+        vpn = (m[$0] == "vpn") ? 1 : 0;
+        printf "%s{\"package\":\"%s\",\"vpn\":%s}", sep, $0, vpn;
+        sep = ",";
+      }
+    ' "$RUN_DIR/_pkgs.tmp"
+    rm -f "$RUN_DIR/_pkgs.tmp"
+    printf ']}\n'
+    ;;
+  vpn-app)
+    # 语义：勾选=走VPN（入表+mode=vpn）；取消=彻底移除（默认就是直连，
+    # 不保留任何 direct 记录——用户不需要"直连列表"概念）。
+    package_name "$1" && flag "$2" || fail "包名或开关值无效"
+    lock_edit
+    touch "$DIRECT_APPS_FILE" || fail "无法写入应用列表"
+    touch "$APP_MODES" 2>/dev/null
+    pending="$APP_MODES.tmp.$$"
+    awk -v p="$1" '$1!=p' "$APP_MODES" > "$pending"
+    if [ "$2" = 1 ]; then
+      grep -Fxq "$1" "$DIRECT_APPS_FILE" || printf '%s\n' "$1" >> "$DIRECT_APPS_FILE"
+      printf '%s vpn\n' "$1" >> "$pending"
+    else
+      pending2="$DIRECT_APPS_FILE.tmp.$$"
+      awk -v p="$1" '$0!=p' "$DIRECT_APPS_FILE" > "$pending2"
+      mv "$pending2" "$DIRECT_APPS_FILE"
+    fi
+    mv "$pending" "$APP_MODES" || fail "保存失败"
+    changed; ok ;;
+  vpn-apps-auto)
+    lock_edit
+    vpn_apps_auto
+    changed; ok ;;
+  vpn-domains-get)
+    if [ -s "$VPN_DOMAINS_FILE" ]; then cat "$VPN_DOMAINS_FILE"; else echo "[]"; fi ;;
+  vpn-domains-set)
+    lock_edit
+    pending="$VPN_DOMAINS_FILE.tmp.$$"
+    printf '%s' "$1" | tr ',' '\n' | awk '
+      { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 == "") next
+        if (length($0) > 253 || $0 !~ /^([A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z0-9-]+$/ || ++n > 200) exit 1
+        print tolower($0)
+      }
+    ' > "$pending" || fail "域名格式无效"
+    mv -f "$pending" "$VPN_DOMAINS_FILE" || fail "保存失败"
+    changed; ok ;;
+  app-mode)
+    package_name "$1" && grep -Fxq "$1" "$DIRECT_APPS_FILE" || fail "请先选择应用"
+    case "$2" in auto|direct|vpn|system) ;; *) fail "出口参数错误" ;; esac
+    lock_edit
+    pending="$APP_MODES.tmp.$$"
+    touch "$APP_MODES" || fail "配置目录不可用"
+    awk -v p="$1" '$1!=p' "$APP_MODES" > "$pending" || fail "读取配置失败"
+    printf '%s %s\n' "$1" "$2" >> "$pending" || fail "保存失败"
+    mv "$pending" "$APP_MODES" || fail "更新失败"
+    changed; ok ;;
+  route-check)
+    package_name "$1" && grep -Fxq "$1" "$DIRECT_APPS_FILE" || fail "请先选择应用"
+    valid_upstreams domestic "$2" || fail "请输入单个 IPv4 地址"
+    case "$2" in *,*) fail "请输入单个地址" ;; esac
+    ids=$(resolve_pkg_uids "$1") || fail "无法可靠识别 UID"
+    for id in $ids; do
+      iprt -4 route get "$2" uid "$id" || fail "路由不可用"
+    done
+    echo "仅为新建、未绑定网络的 IPv4 套接字查询。没有向地址发包。公网出口、旧连接与服务端判定未知。" ;;
+  apps-toggle)
+    package_name "$1" && flag "$2" || fail "应用包名或开关值无效"
+    lock_edit
+    touch "$DIRECT_APPS_FILE" || fail "无法写入应用列表"
+    pending="$DIRECT_APPS_FILE.tmp.$$"
+    awk -v p="$1" '$0!=p' "$DIRECT_APPS_FILE" > "$pending" || fail "无法更新应用列表"
+    [ "$2" = 0 ] || printf '%s\n' "$1" >> "$pending" || fail "无法更新应用列表"
+    mv -f "$pending" "$DIRECT_APPS_FILE" || fail "无法更新应用列表"
+    if [ "$1" = com.netease.uuremote ] && [ "$2" = 0 ]; then rm -f "$HOME_PIN"; fi
+    changed; ok
+    ;;
+  domains-get)
+    [ ! -f "$CUSTOM_DOMAINS_FILE" ] || cat "$CUSTOM_DOMAINS_FILE"
+    ;;
+  domains-set)
+    lock_edit
+    pending="$CUSTOM_DOMAINS_FILE.tmp.$$"
+    printf '%s\n' "$1" | tr ',' '\n' | awk '
+      {gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0=="") next
+       if (length($0)>253 || $0 !~ /^([A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z0-9-]+$/ || ++n>1000) exit 1
+       print tolower($0)}
+    ' > "$pending" || fail "每行请输入一个有效域名，最多 1000 条"
+    mv -f "$pending" "$CUSTOM_DOMAINS_FILE" || fail "无法更新域名列表"
+    changed; ok
+    ;;
+  routes-get) [ ! -f "$APP_RULES" ] || cat "$APP_RULES" ;;
+  routes-set)
+    lock_edit
+    pending="$APP_RULES.tmp.$$"
+    printf '%s\n' "$1" | validate_rules > "$pending" || fail "包名、IPv4 网段或出口无效。请检查重复规则和网段边界，最多 96 条"
+    [ ! -f "$APP_RULES" ] || cp "$APP_RULES" "$BAK_DIR/app-routes.prev" || fail "备份失败"
+    mv -f "$pending" "$APP_RULES" || fail "保存失败"
+    changed; ok ;;
+  routes-restore)
+    lock_edit
+    pending="$APP_RULES.tmp.$$"
+    validate_rules < "$BAK_DIR/app-routes.prev" > "$pending" || fail "没有有效备份"
+    mv -f "$pending" "$APP_RULES" || fail "回滚失败"
+    changed; ok ;;
+  performance)
+    echo "按需读取，CPU 时间为进程累计值"
+    for f in "$LOOP_LOCK/pid" "$MON_PID_FILE" "$RUN_DIR/observer.pid" "$RUN_DIR/ipn.pid" "$CHINADNS_PID_FILE"; do
+      pid=$(cat "$f" 2>/dev/null)
+      case "$pid" in ''|*[!0-9]*) continue ;; esac
+      [ -d "/proc/$pid" ] || continue
+      printf '\nPID %s · ' "$pid"
+      awk '/^Name:|^VmRSS:|^Threads:/{printf "%s ",$0}' "/proc/$pid/status"
+      awk '{printf "CPU %.3f 秒\n",$1/1000000000}' "/proc/$pid/schedstat"
+      cat "/proc/$pid/wchan" 2>/dev/null; echo
+    done ;;
+  backup)
+    lock_edit
+    dest="$BAK_DIR/ui-$(date +%Y%m%d-%H%M%S)-$$"
+    mkdir "$dest" || fail "备份目录创建失败"
+    for f in "$HOME_RESOLVER" "$MAIN_CONF" "$APP_MODES" "$APP_RULES" "$HOME_PIN" "$HOME_DNS" "$HOME_WIFI_FILE" "$GW_MAP_FILE" "$VPN_DOMAINS_FILE" "$DIRECT_APPS_FILE" "$CUSTOM_DOMAINS_FILE"; do
+      [ -f "$f" ] || continue
+      cp "$f" "$dest/" || fail "备份未完成"
+    done
+    (cd "$dest" && sha256sum ./* > manifest) || fail "生成校验失败"
+    printf '%s\n' "$dest" > "$BAK_DIR/latest.tmp" && mv "$BAK_DIR/latest.tmp" "$BAK_DIR/latest" || fail "写入索引失败"
+    printf '%s\n' "$dest" ;;
+  restore)
+    [ -f "$DISABLED_FLAG" ] && [ ! -f "$LOOP_LOCK/pid" ] || fail "请先关闭总开关"
+    lock_edit
+    dest=$(cat "$BAK_DIR/latest" 2>/dev/null)
+    case "$dest" in "$BAK_DIR"/ui-*) ;; *) fail "没有可用备份" ;; esac
+    [ "$dest" = "$BAK_DIR/$(basename "$dest")" ] && [ ! -L "$dest" ] || fail "备份路径无效"
+    (cd "$dest" && sha256sum -c manifest >/dev/null) || fail "备份校验失败"
+    [ -f "$dest/main.conf" ] || fail "缺少主配置"
+    for f in "$HOME_RESOLVER" "$MAIN_CONF" "$APP_MODES" "$APP_RULES" "$HOME_PIN" "$HOME_DNS" "$HOME_WIFI_FILE" "$GW_MAP_FILE" "$VPN_DOMAINS_FILE" "$DIRECT_APPS_FILE" "$CUSTOM_DOMAINS_FILE"; do
+      src="$dest/${f##*/}"
+      if [ -f "$src" ]; then
+        pending="$f.tmp.$$"
+        cp "$src" "$pending" && mv "$pending" "$f" || fail "恢复未完成，请保持关闭"
+      else
+        rm -f "$f" || fail "恢复未完成"
+      fi
+    done
+    ok ;;
+  logs-clear) : > "$LOG_FILE"; ok ;;
+  logs) if [ -f "$LOG_FILE" ]; then tail -n 100 "$LOG_FILE"; else echo "暂无运行记录"; fi ;;
+  diag)
+    status_json
+    echo "专属策略（内核实际条目）"
+    ip -4 rule show | grep -E '^94[0-8][0-9]:' || true
+    echo "自动分流表网段数"
+    iprt -4 route show table 1616 proto 242 | wc -l
+    printf '\n--- 本模块 IPv4 DNS 与 IPv6 规则 ---\n'
+    iptables -w 1 -t nat -S 2>/dev/null | grep -F PDM_ || true
+    iptables -w 1 -t filter -S 2>/dev/null | grep -F PDM_ || true
+    ip6tables -w 1 -t filter -S 2>/dev/null | grep -F PDM_ || true
+    printf '\n--- 本模块应用路由 ---\n'
+    /system/bin/ip -4 rule show lookup "$PDM_DIRECT_TABLE" 2>/dev/null
+    /system/bin/iprt -4 route show table "$PDM_DIRECT_TABLE" proto 242 2>/dev/null
+    printf '\n--- 最近运行记录 ---\n'
+    [ ! -f "$LOG_FILE" ] || tail -n 12 "$LOG_FILE"
+    ;;
+  *) fail "未知命令" ;;
+esac

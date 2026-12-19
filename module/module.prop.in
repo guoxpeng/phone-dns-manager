@@ -1,0 +1,7 @@
+id=@MODULE_ID@
+name=@MODULE_NAME@
+version=@MODULE_VERSION@
+versionCode=@MODULE_VERSION_CODE@
+author=接续开发（审核用骨架，待原作者复核）
+description=@MODULE_DESC@
+webuiIcon=webroot/icon.svg
